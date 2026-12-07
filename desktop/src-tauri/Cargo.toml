@@ -40,6 +40,8 @@ gethostname = "0.5"
 dirs = "5"
 tauri-plugin-dialog = "2"
 arboard = "3"
+# Headless terminal parser: the screen model behind the dtach backend (src/dtach.rs).
+vt100 = "0.16"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png"] }
 # Plan-agent MCP tokens (brief §"MCP security" 1): 256-bit token from the OS RNG, only its SHA-256

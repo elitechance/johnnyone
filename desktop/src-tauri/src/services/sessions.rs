@@ -61,15 +61,25 @@ fn live_tmux_session_names() -> Option<HashSet<String>> {
         .args(["list-sessions", "-F", "#{session_name}"])
         .output()
         .ok()
-        .filter(|output| output.status.success())?;
-    Some(
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(|line| line.trim_end_matches(['\r', '\n']))
-            .filter(|line| !line.is_empty())
-            .map(ToOwned::to_owned)
-            .collect(),
-    )
+        .filter(|output| output.status.success());
+    // dtach sessions are live terminals too. On a dtach-only host tmux has no server to ask, and
+    // the dtach listing is then the whole answer rather than "unknown".
+    let dtach = crate::dtach::live_names();
+    if out.is_none() && dtach.is_empty() {
+        return None;
+    }
+    let mut names: HashSet<String> = out
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(|line| line.trim_end_matches(['\r', '\n']))
+                .filter(|line| !line.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    names.extend(dtach);
+    Some(names)
 }
 
 /// The external tmux session name a row expects, if it recorded one.

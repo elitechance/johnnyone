@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod commands;
 pub mod db;
+pub mod dtach;
 pub mod events;
 pub mod host;
 pub mod host_supervisor;
