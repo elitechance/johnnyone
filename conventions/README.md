@@ -19,6 +19,7 @@ Important paths:
 - `desktop/src-tauri/src/services/agent_plans.rs` — Planner/development orchestration, phase execution, T1/T2 prompt rendering.
 - `desktop/src-tauri/src/services/planner_prompts.rs` — Default planner prompt templates.
 - `desktop/src-tauri/src/terminal.rs` — tmux terminal runtime.
+- `desktop/src-tauri/src/dtach.rs` — opt-in dtach terminal backend (raw input/output); see `docs/operations.md`.
 - `desktop/src-tauri/src/db/` and `desktop/src-tauri/migrations/` — Local SQLite state.
 
 ## UI Planning Expectations

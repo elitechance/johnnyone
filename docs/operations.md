@@ -201,6 +201,24 @@ chat_host.rs`, `agent/mod.rs` (reject or implement), and the frontend dropdowns
   pane) and chat/planner headless (`grok --output-format streaming-json --single`
   with `-r` for session resume).
 
+## Terminal backend: tmux (default) or dtach (opt-in)
+
+Agent sessions run in `tmux` by default. Launch the desktop with
+`JOHNNYONE_TERMINAL_BACKEND=dtach` and NEW owned sessions run under **dtach** instead
+(`desktop/src-tauri/src/dtach.rs`): input is written to the session as raw bytes, and output is
+logged byte-for-byte by `script`, whether or not anything is watching. Needs `dtach` and
+util-linux `script` on PATH; Linux only.
+
+- Files per session, in `$XDG_RUNTIME_DIR/johnnyone-dtach/` (override: `JOHNNYONE_DTACH_DIR`):
+  `johnnyone_<sessionId>.sock` (input + resize), `.log` (raw output, kept after the session
+  ends), `.pid`, `.size`.
+- Watch one by hand: `dtach -a <dir>/johnnyone_<sessionId>.sock` (detach by closing the terminal —
+  the detach key is disabled so every byte reaches the agent), or `tail -f` the `.log`.
+- The backend is per SESSION, carried by its pane id (`dtach:<name>` vs tmux's `%N`), so tmux
+  sessions, attached external tmux sessions and dtach sessions coexist on one host.
+- **Still tmux-only:** plan-chat agents (`plan_agent_tmux.rs`) and the question watcher
+  (`question_watch.rs`) call tmux directly. The question watcher does not see dtach sessions.
+
 ## Terminal attach path (debugging "stuck attaching")
 
 The terminal does NOT use the GraphQL relay-RPC path. The browser (and

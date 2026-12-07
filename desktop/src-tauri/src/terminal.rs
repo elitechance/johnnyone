@@ -261,7 +261,7 @@ pub async fn send_terminal_keys(
     }
     let terminal = ensure_terminal_session_for_input(state, &session_id).await?;
 
-    run_tmux(send_keys_named_args(&terminal.pane_id, keys)).await?;
+    press_keys(&terminal.pane_id, keys).await?;
 
     state
         .terminal_last_input_at
@@ -332,7 +332,9 @@ pub async fn kill_terminal_session_checked(
 
     let tmux_session_name = tmux_session_name(session_id);
     let mut killed = false;
-    if tmux_has_session(&tmux_session_name).await {
+    if crate::dtach::alive(&tmux_session_name) {
+        killed = crate::dtach::kill(&tmux_session_name).await?;
+    } else if tmux_has_session(&tmux_session_name).await {
         run_tmux(vec![
             "kill-session".to_string(),
             "-t".to_string(),
@@ -1168,6 +1170,10 @@ async fn create_tmux_session(
     };
 
     let (command, args) = provider_command(config);
+    if crate::dtach::enabled() {
+        crate::dtach::create(tmux_session_name, &working_dir, &command, &args, cols, rows).await?;
+        return run_setup_commands(tmux_session_name, config).await;
+    }
     let mut tmux_args = vec![
         "new-session".to_string(),
         "-d".to_string(),
@@ -1184,7 +1190,11 @@ async fn create_tmux_session(
     tmux_args.extend(args);
 
     run_tmux(tmux_args).await?;
+    run_setup_commands(tmux_session_name, config).await
+}
 
+/// Type a shell session's setup commands into its freshly-spawned pane.
+async fn run_setup_commands(tmux_session_name: &str, config: &SessionConfig) -> Result<(), String> {
     // Shell sessions with setup commands: type them into the freshly-spawned
     // pane (e.g. cd into the app + launch an agent CLI), then pause so an agent
     // launched by the setup is ready before the caller sends any prompt/input.
@@ -1197,9 +1207,9 @@ async fn create_tmux_session(
             for line in setup.lines() {
                 let trimmed = line.trim_end();
                 if !trimmed.is_empty() {
-                    run_tmux(send_keys_literal_args(&pane_id, trimmed)).await?;
+                    type_literal(&pane_id, trimmed).await?;
                 }
-                run_tmux(send_keys_named_args(&pane_id, &["Enter".to_string()])).await?;
+                press_keys(&pane_id, &["Enter".to_string()]).await?;
             }
             // Boot delay for any agent CLI launched by the setup commands.
             tokio::time::sleep(std::time::Duration::from_secs(4)).await;
@@ -1295,8 +1305,17 @@ async fn tmux_session_names() -> Result<Vec<String>, String> {
         "-F".to_string(),
         "#{session_name}".to_string(),
     ])
-    .await?;
-    Ok(parse_session_names(&out))
+    .await;
+    let dtach = crate::dtach::live_names();
+    let mut names = match out {
+        Ok(out) => parse_session_names(&out),
+        // No tmux server is the normal state of a dtach-only host, and the dtach listing alone is
+        // then the whole truth. With no dtach sessions either, keep the "could not ask" error.
+        Err(_) if !dtach.is_empty() => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    names.extend(dtach);
+    Ok(names)
 }
 
 /// Exact session names out of `list-sessions -F '#{session_name}'`.
@@ -1348,8 +1367,15 @@ pub async fn list_tmux_inventory() -> Result<Vec<(String, i64, u32)>, String> {
         "-F".to_string(),
         "#{session_name}\t#{session_created}\t#{session_attached}".to_string(),
     ])
-    .await?;
-    Ok(parse_session_inventory(&out))
+    .await;
+    let dtach = crate::dtach::inventory();
+    let mut inventory = match out {
+        Ok(out) => parse_session_inventory(&out),
+        Err(_) if !dtach.is_empty() => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    inventory.extend(dtach);
+    Ok(inventory)
 }
 
 /// The J1 session id owned by a tmux session name — `Some(id)` ONLY for exactly
@@ -1372,6 +1398,9 @@ pub async fn kill_owned_orphan_pane(name: &str) -> Result<bool, String> {
         return Err(format!(
             "kill_owned_orphan_pane: '{name}' is not an owned johnnyone_<uuid> name; refusing"
         ));
+    }
+    if crate::dtach::alive(name) {
+        return crate::dtach::kill(name).await;
     }
     run_tmux(vec![
         "kill-session".to_string(),
@@ -1443,6 +1472,11 @@ fn first_pane_for_session(output: &str, session_name: &str) -> Option<String> {
 
 /// First pane of the named session — exact match, with no tmux target matching involved.
 async fn list_first_pane(tmux_session_name: &str) -> Result<String, String> {
+    // A dtach session has exactly one terminal; its pane id is derived, and carries the backend
+    // to every pane-level call below.
+    if crate::dtach::alive(tmux_session_name) {
+        return Ok(crate::dtach::pane_id(tmux_session_name));
+    }
     let output = run_tmux(vec![
         "list-panes".to_string(),
         "-a".to_string(),
@@ -1456,6 +1490,9 @@ async fn list_first_pane(tmux_session_name: &str) -> Result<String, String> {
 }
 
 async fn resize_pane(pane_id: &str, cols: u16, rows: u16) -> Result<(), String> {
+    if let Some(name) = crate::dtach::pane_name(pane_id) {
+        return crate::dtach::resize(name, cols, rows);
+    }
     run_tmux(vec![
         "resize-pane".to_string(),
         "-t".to_string(),
@@ -1470,6 +1507,9 @@ async fn resize_pane(pane_id: &str, cols: u16, rows: u16) -> Result<(), String> 
 }
 
 async fn pane_size(pane_id: &str) -> Result<(u16, u16), String> {
+    if let Some(name) = crate::dtach::pane_name(pane_id) {
+        return crate::dtach::size(name);
+    }
     let output = run_tmux(vec![
         "display-message".to_string(),
         "-p".to_string(),
@@ -1546,7 +1586,25 @@ async fn snapshot_from_capture(
     })
 }
 
+/// Capture a dtach pane from its screen model. Off the async threads: the first capture after a
+/// host restart replays the session's log.
+async fn capture_dtach(name: &str, history: u16) -> Result<TerminalCapture, String> {
+    let name = name.to_string();
+    let capture = tokio::task::spawn_blocking(move || crate::dtach::capture(&name, history))
+        .await
+        .map_err(|e| format!("dtach capture task failed: {e}"))??;
+    Ok(TerminalCapture {
+        content: capture.content,
+        cursor_x: capture.cursor_x,
+        cursor_y: capture.cursor_y,
+        history_lines: capture.history_lines,
+    })
+}
+
 async fn capture_terminal(pane_id: &str) -> Result<TerminalCapture, String> {
+    if let Some(name) = crate::dtach::pane_name(pane_id) {
+        return capture_dtach(name, LIVE_CAPTURE_SCROLLBACK_LINES).await;
+    }
     let (cursor_x, cursor_y, history_size) = pane_cursor_meta(pane_id).await?;
     let content = if history_size > 0 {
         let scrollback = history_size
@@ -1587,6 +1645,9 @@ async fn capture_terminal_with_history(
     pane_id: &str,
     history_rows: u16,
 ) -> Result<TerminalCapture, String> {
+    if let Some(name) = crate::dtach::pane_name(pane_id) {
+        return capture_dtach(name, history_rows.clamp(1, MAX_HISTORY_CAPTURE_LINES)).await;
+    }
     let start = format!(
         "-{}",
         history_rows.clamp(1, MAX_HISTORY_CAPTURE_LINES),
@@ -1700,7 +1761,7 @@ async fn send_single_line_input(
     for segment in input.split_inclusive('\r') {
         let text = segment.trim_end_matches('\r');
         if !text.is_empty() {
-            run_tmux(send_keys_literal_args(pane_id, text)).await?;
+            type_literal(pane_id, text).await?;
         }
         if segment.ends_with('\r') && submit {
             if provider == CliProvider::Codex {
@@ -1722,9 +1783,7 @@ async fn send_raw_input(
     working_directory: &str,
 ) -> Result<(), String> {
     if input == "\u{3}" {
-        return run_tmux(send_keys_named_args(pane_id, &["C-c".to_string()]))
-            .await
-            .map(|_| ());
+        return press_keys(pane_id, &["C-c".to_string()]).await;
     }
 
     let input = normalize_terminal_input(input);
@@ -1743,7 +1802,7 @@ async fn send_raw_input(
         }
         if submit {
             sleep(Duration::from_millis(250)).await;
-            run_tmux(send_keys_named_args(pane_id, &["C-m".to_string()])).await?;
+            press_keys(pane_id, &["C-m".to_string()]).await?;
         }
         return Ok(());
     }
@@ -1752,12 +1811,29 @@ async fn send_raw_input(
 }
 
 async fn send_submit_key(pane_id: &str) -> Result<(), String> {
-    run_tmux(send_keys_named_args(pane_id, &["C-m".to_string()]))
-        .await
-        .map(|_| ())
+    press_keys(pane_id, &["C-m".to_string()]).await
+}
+
+/// Type literal text into a pane — the one place the two backends' text input diverges.
+async fn type_literal(pane_id: &str, text: &str) -> Result<(), String> {
+    if let Some(name) = crate::dtach::pane_name(pane_id) {
+        return crate::dtach::send_bytes(name, text.as_bytes());
+    }
+    run_tmux(send_keys_literal_args(pane_id, text)).await.map(|_| ())
+}
+
+/// Send named keys (Enter, C-c, Down …) to a pane, in order, as one write.
+async fn press_keys(pane_id: &str, keys: &[String]) -> Result<(), String> {
+    if let Some(name) = crate::dtach::pane_name(pane_id) {
+        return crate::dtach::send_keys(name, keys);
+    }
+    run_tmux(send_keys_named_args(pane_id, keys)).await.map(|_| ())
 }
 
 async fn paste_buffer(pane_id: &str, input: &str) -> Result<(), String> {
+    if let Some(name) = crate::dtach::pane_name(pane_id) {
+        return crate::dtach::paste(name, input);
+    }
     let buffer_name = format!("johnnyone-{}", uuid::Uuid::new_v4());
     let mut child = Command::new("tmux")
         .args(["load-buffer", "-b", &buffer_name, "-"])
@@ -1944,6 +2020,93 @@ mod tests {
         fn size<'a>(&'a self, _pane_id: &'a str) -> OpsFuture<'a, Result<(u16, u16), String>> {
             Box::pin(async { Ok((100, 30)) })
         }
+    }
+
+    /// Poll a session's captured screen until it shows `needle`.
+    async fn screen_shows(state: &AppState, sid: &str, needle: &str) {
+        let mut last = String::new();
+        for _ in 0..200 {
+            if let Ok(snapshot) = capture_terminal_session(state, sid).await {
+                if snapshot.content.contains(needle) {
+                    return;
+                }
+                last = snapshot.content;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("screen never showed {needle:?}; last screen:\n{last}");
+    }
+
+    /// A session living under dtach is driven through the SAME public functions as a tmux one —
+    /// capture, text input, paste, named keys, resize, kill — with the backend picked up from the
+    /// pane id alone. Started with `dtach::create` directly so the test does not flip the
+    /// process-wide backend switch under the tmux tests running beside it.
+    #[tokio::test]
+    async fn a_dtach_session_is_driven_through_the_ordinary_terminal_api() {
+        let dtach_installed = std::process::Command::new("dtach")
+            .arg("--help")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok();
+        if !dtach_installed {
+            eprintln!("dtach not installed; skipping");
+            return;
+        }
+        let (state, _root) = crate::test_support::test_state();
+        let sid = crate::services::sessions::create_session(
+            &state,
+            crate::db::models::CreateSessionInput {
+                provider: Some("shell".into()),
+                model: None,
+                working_directory: Some("/tmp".into()),
+                title: Some("dtach".into()),
+                kind: None,
+                setup_commands: None,
+                tmux_session_name: None,
+            },
+        )
+        .unwrap()
+        .id;
+        let name = tmux_session_name(&sid);
+        let program = r#"stty -echo; echo ready; while IFS= read -r l; do echo "got:$l:$(stty size)"; done"#;
+        crate::dtach::create(&name, "/tmp", "sh", &["-c".to_string(), program.to_string()], 100, 30)
+            .await
+            .unwrap();
+
+        screen_shows(&state, &sid, "ready").await;
+        let snapshot = capture_terminal_session(&state, &sid).await.unwrap();
+        assert_eq!(snapshot.pane_id, crate::dtach::pane_id(&name));
+        assert_eq!((snapshot.cols, snapshot.rows), (100, 30));
+
+        // Text that tmux's option parser or a shell would have mangled arrives as typed.
+        send_terminal_input(&state, sid.clone(), "-la -- $HOME 'q'\r".into()).await.unwrap();
+        screen_shows(&state, &sid, "got:-la -- $HOME 'q':30 100").await;
+
+        // Multi-line input takes the paste path.
+        send_terminal_input(&state, sid.clone(), "one\ntwo\r".into()).await.unwrap();
+        screen_shows(&state, &sid, "got:one:").await;
+        screen_shows(&state, &sid, "got:two:").await;
+
+        resize_terminal(&state, sid.clone(), 90, 28).await.unwrap();
+        send_terminal_keys(&state, sid.clone(), &["k".to_string(), "Enter".to_string()]).await.unwrap();
+        screen_shows(&state, &sid, "got:k:28 90").await;
+
+        assert!(kill_terminal_session_checked(&state, &sid).await.unwrap());
+        assert!(!crate::dtach::alive(&name));
+        let (status, pane): (String, Option<String>) = state
+            .db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT terminal_status, tmux_pane_id FROM sessions WHERE id = ?1",
+                    params![sid],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(|e| e.to_string())
+            })
+            .unwrap();
+        assert_eq!((status.as_str(), pane), ("detached", None));
+        let _ = std::fs::remove_file(crate::dtach::log_path(&name).unwrap());
     }
 
     fn worker_of(state: &AppState, plan_status: &str, phase_status: &str) -> (String, String) {
