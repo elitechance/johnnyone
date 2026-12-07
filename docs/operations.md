@@ -326,6 +326,27 @@ Notes:
 - Pages project name is always `johnnyone` (slug from `lokal.yaml`), regardless
   of worker env → `https://johnnyone.pages.dev`.
 
+### Staging: `oxen` (not production)
+
+`--env oxen` is the staging environment for the oxen work. It lives in the **`static`** Cloudflare
+account, not the production one, so it cannot touch the live J1.
+
+```bash
+lokal cf deploy --env oxen --cf-account static   # worker + web, one deploy
+```
+
+- One worker, `johnnyone-oxen`, serves the web build and the API at **https://oxen.lokalbase.app**
+  (single-domain mode: `environments.oxen.domain` with no `worker_domain`). D1: `johnnyone-oxen-db`.
+- The hostname is attached with a zone **route**, `oxen.lokalbase.app/*` → `johnnyone-oxen`, added
+  once by hand. `lokal` skips its own custom-domain step here because `~/.lokal/cf.yaml` names no
+  zone for `static`; the zone's wildcard record already brings the hostname to Cloudflare. Always
+  write the hostname in full in a route — a `*` in the host part would catch every app in the zone.
+- Seeds do not run for this env (`lokal` seeds only dev/qa). The tenant and admin were inserted
+  once with a password that is NOT the dev-seed one; it is kept outside the repo.
+- Staging desktop: run a second engine with its own port and database, e.g.
+  `JOHNNYONE_HOST_ADDR=127.0.0.1:7799 JOHNNYONE_DB_PATH=~/.local/share/johnnyone-oxen/johnnyone.db
+  JOHNNYONE_WORKER_URL=https://oxen.lokalbase.app JOHNNYONE_TERMINAL_BACKEND=dtach`.
+
 ### Post-deploy smoke check
 
 ```bash
