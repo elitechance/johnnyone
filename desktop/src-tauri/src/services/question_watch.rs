@@ -8,9 +8,10 @@
 //! report the same question over and over. [`QuestionWatch`] is the layer that
 //! remembers what has already been reported.
 //!
-//! It is deliberately pure, like the detector it wraps: no tmux, no
+//! It is deliberately pure, like the detector it wraps: no terminal, no
 //! `std::process`, no `std::fs`, no network. The caller captures the screen
-//! and hands the text in.
+//! and hands the text in. Agent panes are dtach sessions (read through the
+//! dtach screen model); tmux panes from before the move are still read.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -349,8 +350,12 @@ pub async fn sweep_and_report(
     //    the ask to whichever agent happened to start the poll.
     let rows = session_pane_rows(state)?;
 
-    // 1. Which panes exist. A failure here is fatal to the pass.
-    let listing = run_tmux(list_panes_argv()).await?;
+    // 1. Which panes exist: every dtach session (the agents' terminal), plus any tmux pane left
+    //    from before the move to dtach. No tmux server is normal now, so its failure is not.
+    let listing = pane_listing(
+        &crate::dtach::live_names(),
+        run_tmux(list_panes_argv()).await.unwrap_or_default().as_str(),
+    );
 
     // 2. Which of them are the host's own agent panes — minus every plan agent's pane: its data
     //    flows only through stream-json, never a raw pane read (plan agent in tmux, D1).
@@ -363,7 +368,7 @@ pub async fn sweep_and_report(
     //    the next pass re-lists and finds it gone.
     let mut screens: Vec<(String, String)> = Vec::new();
     for pane_id in pane_ids {
-        match run_tmux(capture_argv(&pane_id)).await {
+        match capture_screen(&pane_id).await {
             Ok(screen) => screens.push((pane_id, screen)),
             Err(err) => {
                 tracing::debug!(pane_id = %pane_id, error = %err, "skipping uncapturable pane");
@@ -463,6 +468,31 @@ pub fn capture_argv(pane_id: &str) -> Vec<String> {
         "-t".to_string(),
         pane_id.to_string(),
     ]
+}
+
+/// One listing in the `list_panes_argv()` shape (`<session>\t<pane id>` per line): every dtach
+/// session as `<name>\tdtach:<name>`, then the tmux listing as given.
+pub fn pane_listing(dtach_names: &[String], tmux_listing: &str) -> String {
+    let mut out = String::new();
+    for name in dtach_names {
+        out.push_str(&format!("{name}\t{}\n", crate::dtach::pane_id(name)));
+    }
+    out.push_str(tmux_listing);
+    out
+}
+
+/// The visible screen of a pane, as plain text: from the dtach screen model for a dtach pane,
+/// from `capture-pane` for a tmux one.
+async fn capture_screen(pane_id: &str) -> Result<String, String> {
+    match crate::dtach::pane_name(pane_id) {
+        Some(name) => {
+            let name = name.to_string();
+            tokio::task::spawn_blocking(move || crate::dtach::screen_text(&name))
+                .await
+                .map_err(|e| e.to_string())?
+        }
+        None => run_tmux(capture_argv(pane_id)).await,
+    }
 }
 
 /// The prefix every tmux session this host owns is named with.
@@ -677,6 +707,24 @@ mod tests {
 
     /// The lookup is by the pane's EXACT id, and it hands back the session id —
     /// the first element of the row, not the pane id.
+    #[test]
+    fn dtach_sessions_are_watched_and_plan_agents_still_excluded() {
+        let (a, plan) = (uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string());
+        let names = vec![format!("johnnyone_{a}"), format!("johnnyone_{plan}"), "kord".to_string()];
+        let listing = pane_listing(&names, "johnnyone_old\t%4\nj1\t%1\n");
+        let (pa, pp) = (format!("dtach:johnnyone_{a}"), format!("dtach:johnnyone_{plan}"));
+        assert_eq!(
+            agent_pane_ids(&listing),
+            vec![pa.clone(), pp, "%4".to_string()],
+            "every owned pane, dtach first, legacy tmux after; never a foreign session"
+        );
+        assert_eq!(
+            watchable_pane_ids(&listing, |sid| sid == plan),
+            vec![pa, "%4".to_string()],
+            "a plan agent's dtach pane is view-only and never captured"
+        );
+    }
+
     #[test]
     fn question_session_exact_pane_id_match_returns_that_session_id() {
         let rows = vec![

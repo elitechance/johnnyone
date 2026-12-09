@@ -4,7 +4,7 @@
 //! on the existing chat paths (`chat_host::send_chat_message_blocking`, the relay's
 //! `handle_relay_chat`, `commands::chat`): one `claude --print --resume` per turn, run VISIBLY in the
 //! session's own `johnnyone_<sid>` tmux pane, its data read only from the turn's stream-json
-//! (`plan_agent_tmux`, D1 2026-11-23). This module only decides the EXTRA launch arguments for such
+//! (`plan_agent_pane`, D1 2026-11-23). This module only decides the EXTRA launch arguments for such
 //! a turn — it builds arguments and writes the private MCP config, it never spawns anything:
 //!
 //! - [`plan_agent_extras`]: `None` for any session that is not a live plan's agent; `Err` once the
@@ -203,7 +203,7 @@ fn token_holders(state: &AppState, initiative_id: &str) -> Vec<String> {
 
 fn remove_turns(state: &AppState, initiative_id: &str) {
     let store = settings_service::resolve_initiatives_dir(state);
-    let Ok(dir) = crate::services::plan_agent_tmux::turns_dir(&store, initiative_id) else { return };
+    let Ok(dir) = crate::services::plan_agent_pane::turns_dir(&store, initiative_id) else { return };
     match std::fs::remove_dir_all(&dir) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -403,10 +403,10 @@ mod tests {
             assert!(!extras.mcp_config_path.contains(secret.as_str()), "path holds token material");
         }
         assert_eq!(cfg.env_vars, vec![("CLAUDECODE".to_string(), String::new())]);
-        // The same turn as it really runs: inside the plan agent's tmux pane. Neither the tmux
-        // command string nor the generated turn script holds token material (fake tmux; no CLI).
-        let tmux = std::sync::Arc::new(crate::services::plan_agent_tmux::fake::FakeTmux::default());
-        let (_proc, _rx) = crate::services::plan_agent_tmux::spawn_plan_agent_turn_with(
+        // The same turn as it really runs: inside the plan agent's pane. Neither the pane
+        // command nor the generated turn script holds token material (fake panes; no CLI).
+        let tmux = std::sync::Arc::new(crate::services::plan_agent_pane::fake::FakePanes::default());
+        let (_proc, _rx) = crate::services::plan_agent_pane::spawn_plan_agent_turn_with(
             &state,
             tmux.clone(),
             cfg.clone(),
@@ -416,14 +416,14 @@ mod tests {
         )
         .await
         .unwrap();
-        let tmux_cmd: String = tmux.calls().iter().map(|c| c.join(" ")).collect::<Vec<_>>().join("\n");
-        assert!(tmux_cmd.contains("new-session"), "the turn ran in tmux");
+        let pane_cmd: String = tmux.calls().iter().map(|c| c.join(" ")).collect::<Vec<_>>().join("\n");
+        assert!(pane_cmd.starts_with("run johnnyone_"), "the turn ran in its pane");
         let script = std::fs::read_to_string(
-            crate::services::plan_agent_tmux::turns_dir(&store, &p.id).unwrap().join("1.sh"),
+            crate::services::plan_agent_pane::turns_dir(&store, &p.id).unwrap().join("1.sh"),
         )
         .unwrap();
         for secret in [&token, &hash] {
-            assert!(!tmux_cmd.contains(secret.as_str()), "tmux command string holds token material");
+            assert!(!pane_cmd.contains(secret.as_str()), "pane command holds token material");
             assert!(!script.contains(secret.as_str()), "turn script holds token material");
         }
         assert!(script.contains(&extras.mcp_config_path), "the pane command carries the config PATH");
@@ -709,7 +709,7 @@ mod tests {
         let p = plan(&state, &store, "A").await;
         plan_agent_extras(&state, &p.session).unwrap().unwrap();
         assert!(config_path(&p).exists());
-        let turns = crate::services::plan_agent_tmux::turns_dir(&store, &p.id).unwrap();
+        let turns = crate::services::plan_agent_pane::turns_dir(&store, &p.id).unwrap();
         std::fs::create_dir_all(&turns).unwrap();
         std::fs::write(turns.join("1.jsonl"), "{}\n").unwrap();
         let panes = RecordingPanes::default();
@@ -735,7 +735,7 @@ mod tests {
         let store = use_store(&state);
         let p = plan(&state, &store, "A").await;
         plan_agent_extras(&state, &p.session).unwrap().unwrap();
-        let turns = crate::services::plan_agent_tmux::turns_dir(&store, &p.id).unwrap();
+        let turns = crate::services::plan_agent_pane::turns_dir(&store, &p.id).unwrap();
         std::fs::create_dir_all(&turns).unwrap();
         std::fs::write(turns.join("1.jsonl"), "{}\n").unwrap();
         let panes = RecordingPanes::default();
@@ -876,7 +876,7 @@ mod tests {
     /// J1-owned name (fake tmux — no tmux server, no CLI).
     #[tokio::test]
     async fn plan_agent_pane_created_on_first_turn_and_killed_on_every_retire() {
-        use crate::services::plan_agent_tmux::{fake::FakeTmux, spawn_plan_agent_turn_with};
+        use crate::services::plan_agent_pane::{fake::FakePanes, spawn_plan_agent_turn_with};
         let (state, _r) = test_state();
         let store = use_store(&state);
         let panes = RecordingPanes::default();
@@ -886,15 +886,15 @@ mod tests {
         for p in [&a, &b, &c] {
             let extras = plan_agent_extras(&state, &p.session).unwrap().unwrap();
             let cfg = build_config_with("hi", &p.ws.to_string_lossy(), "", None, None, Some(&extras));
-            let tmux = std::sync::Arc::new(FakeTmux::default());
+            let tmux = std::sync::Arc::new(FakePanes::default());
             let _turn = spawn_plan_agent_turn_with(&state, tmux.clone(), cfg, p.session.clone(), crate::providers::claude_code::parse_line, None)
                 .await
                 .unwrap();
             let calls = tmux.calls();
-            let new = calls.iter().find(|c| c[0] == "new-session").expect("first turn creates the pane");
-            assert_eq!(new[3], format!("johnnyone_{}", p.session));
+            let new = calls.iter().find(|c| c[0] == "run").expect("first turn creates the pane");
+            assert_eq!(new[1], format!("johnnyone_{}", p.session));
             assert!(uuid::Uuid::parse_str(&p.session).is_ok(), "johnnyone_<uuid>");
-            assert_eq!(crate::terminal::owned_session_id_from_tmux_name(&new[3]), Some(p.session.clone()));
+            assert_eq!(crate::terminal::owned_session_id_from_tmux_name(&new[1]), Some(p.session.clone()));
         }
         agent_plans::freeze_flip_and_retire_agent(&state, &panes, &a.id, None).await.unwrap();
         agent_plans::delete_plan_with(&state, &panes, b.id.clone()).await.unwrap();

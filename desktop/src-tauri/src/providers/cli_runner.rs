@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 pub type StopFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>;
 
 /// A turn that runs somewhere other than a direct child of the engine — the plan agent's turn runs
-/// inside its tmux pane (`services::plan_agent_tmux`). It is registered in `active_processes` like
+/// inside its tmux pane (`services::plan_agent_pane`). It is registered in `active_processes` like
 /// a child so Stop and the plan agent's retire can end it the same way.
 pub trait ExternalTurn: Send {
     /// End the turn (best effort).
