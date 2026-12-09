@@ -45,6 +45,19 @@
               </div>
             </div>
           }
+          <div class="hrow">
+            <div class="lb">
+              <div class="t">Account</div>
+              <div class="v">{{ user()?.email ?? 'Not signed in' }}</div>
+            </div>
+            <div class="end">
+              @if (showSignIn()) {
+                <button class="fbtn" (click)="signIn()">{{ user() ? 'Sign in again' : 'Sign in' }}</button>
+              } @else {
+                <button class="fbtn" (click)="signOut()">Sign out</button>
+              }
+            </div>
+          </div>
           @if (status.lastError()) {
             <div class="hrow"><div class="lb"><div class="v err">{{ status.lastError() }}</div></div></div>
           }
