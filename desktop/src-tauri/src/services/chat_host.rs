@@ -23,7 +23,7 @@ pub async fn send_chat_message_blocking(
 ) -> Result<ChatRunResult, String> {
     send_chat_message_blocking_with(
         state,
-        std::sync::Arc::new(crate::services::plan_agent_tmux::LiveTmux),
+        std::sync::Arc::new(crate::services::plan_agent_pane::DtachPanes),
         session_id,
         content,
         TURN_IDLE_TIMEOUT,
@@ -31,11 +31,11 @@ pub async fn send_chat_message_blocking(
     .await
 }
 
-/// [`send_chat_message_blocking`] with an explicit tmux and idle timeout (tests pass a fake tmux
+/// [`send_chat_message_blocking`] with an explicit pane host and idle timeout (tests pass fake panes
 /// and a short timeout; nothing else differs).
 pub(crate) async fn send_chat_message_blocking_with(
     state: &AppState,
-    tmux: std::sync::Arc<dyn crate::services::plan_agent_tmux::TmuxRunner>,
+    panes: std::sync::Arc<dyn crate::services::plan_agent_pane::PaneHost>,
     session_id: String,
     content: String,
     stream_idle_timeout: Duration,
@@ -155,10 +155,10 @@ pub(crate) async fn send_chat_message_blocking_with(
     };
 
     // A plan-agent turn runs visibly in its `johnnyone_<sid>` pane; its data still comes only from
-    // the turn's stream-json (`plan_agent_tmux`). Every other turn is the headless `spawn_cli`.
-    let (process, mut rx) = crate::services::plan_agent_tmux::spawn_chat_turn_with(
+    // the turn's stream-json (`plan_agent_pane`). Every other turn is the headless `spawn_cli`.
+    let (process, mut rx) = crate::services::plan_agent_pane::spawn_chat_turn_with(
         state,
-        tmux,
+        panes,
         config,
         session_id.clone(),
         parse_fn,
@@ -540,7 +540,7 @@ pub fn final_assistant_content(
 /// A claimed plan-agent turn: its launch extras and the held one-turn-at-a-time slot.
 pub struct PlanAgentTurn {
     pub extras: claude_code::LaunchExtras,
-    pub slot: crate::services::plan_agent_tmux::TurnSlot,
+    pub slot: crate::services::plan_agent_pane::TurnSlot,
 }
 
 /// The refusal for a chat turn on a session that has ended (archived, or a worker/reviewer whose
@@ -574,7 +574,7 @@ pub fn claim_plan_agent_turn(
         refuse_ended_session(state, session_id)?;
         return Ok(None);
     };
-    let slot = crate::services::plan_agent_tmux::claim_turn(state, session_id)?;
+    let slot = crate::services::plan_agent_pane::claim_turn(state, session_id)?;
     Ok(Some(PlanAgentTurn { extras, slot }))
 }
 

@@ -3867,7 +3867,7 @@ impl AgentService {
         };
 
         let (process, mut rx) =
-            crate::services::plan_agent_tmux::spawn_chat_turn(
+            crate::services::plan_agent_pane::spawn_chat_turn(
                 &state,
                 config,
                 req.session_id.clone(),
@@ -5840,7 +5840,7 @@ mod plans_rpc_tests {
 mod relay_turn_tests {
     use super::*;
     use crate::providers::claude_code;
-    use crate::services::plan_agent_tmux::{fake::FakeTmux, spawn_turn_with, Viewer};
+    use crate::services::plan_agent_pane::{fake::FakePanes, spawn_turn_with, Viewer};
     use crate::test_support::{test_state, tmp_dir};
 
     /// A recorded `claude --print --output-format stream-json` plan-agent turn.
@@ -5870,8 +5870,8 @@ mod relay_turn_tests {
     async fn pane_turn_publishes_deltas_then_final_message_then_complete() {
         let (state, _root) = test_state();
         let dir = tmp_dir("relay-pane-turn").join("turns");
-        let tmux = Arc::new(FakeTmux::default());
-        tmux.set_panes("%1\t0\tjohnnyone_S\n");
+        let tmux = Arc::new(FakePanes::default());
+        tmux.set_panes(&[("johnnyone_S", false)]);
         let cfg = claude_code::build_config_with("hi", "/ws", "", None, None, None);
         let viewer = Viewer { path: "/v".into(), identity: None };
         let (process, mut rx, paths) = spawn_turn_with(
@@ -5952,8 +5952,8 @@ mod relay_turn_tests {
     async fn crashed_pane_turn_still_publishes_its_final_message() {
         let (state, _root) = test_state();
         let dir = tmp_dir("relay-pane-crash").join("turns");
-        let tmux = Arc::new(FakeTmux::default());
-        tmux.set_panes("%1\t0\tjohnnyone_S\n");
+        let tmux = Arc::new(FakePanes::default());
+        tmux.set_panes(&[("johnnyone_S", false)]);
         let cfg = claude_code::build_config_with("hi", "/ws", "", None, None, None);
         let viewer = Viewer { path: "/v".into(), identity: None };
         let (process, mut rx, paths) = spawn_turn_with(

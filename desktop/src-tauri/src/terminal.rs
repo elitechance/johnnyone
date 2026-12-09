@@ -858,7 +858,7 @@ fn session_archived_lookup(state: &AppState, session_id: &str) -> Result<bool, (
 }
 
 /// Plans tab, plan agent in tmux (D1, 2026-11-23): a plan's agent has a VISIBLE pane
-/// `johnnyone_<sid>`, but only its chat turns create or drive it (`services::plan_agent_tmux`) —
+/// `johnnyone_<sid>`, but only its chat turns create or drive it (`services::plan_agent_pane`) —
 /// every turn runs the least-privilege `claude --print` with the j1 MCP flags. The terminal paths
 /// may VIEW that pane once it exists; they never create it (a terminal-created pane would start an
 /// unrestricted interactive CLI) and never type into it (data flows only through stream-json).

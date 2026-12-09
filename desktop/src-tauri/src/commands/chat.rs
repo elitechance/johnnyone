@@ -135,7 +135,7 @@ pub async fn send_chat_message(
     };
 
     // 6. Spawn CLI subprocess
-    let (process, mut rx) = crate::services::plan_agent_tmux::spawn_chat_turn(
+    let (process, mut rx) = crate::services::plan_agent_pane::spawn_chat_turn(
         &state,
         config,
         session_id.clone(),
