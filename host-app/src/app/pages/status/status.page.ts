@@ -95,6 +95,17 @@ export class StatusPage {
     this.openSettings();
   }
 
+  /**
+   * Offer sign-in when there is no user, or when the relay is down: the saved
+   * relay token may have expired (the worker then rejects it as
+   * UNAUTHENTICATED), and the login page is the only in-app way to replace it.
+   */
+  readonly showSignIn = computed(() => !this.user() || !this.status.relayConnected());
+
+  signIn(): void {
+    this.signOut();
+  }
+
   signOut(): void {
     this.auth.logout();
     void this.router.navigateByUrl('/login');
