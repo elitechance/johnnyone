@@ -29,6 +29,7 @@ app:
         local: nx build worker
         dev: nx build worker
         prod: nx build worker
+        oxen: nx build worker
       outputs:
         - dist/worker
 
@@ -49,6 +50,7 @@ app:
         local: nx build web
         dev: nx build web
         prod: nx build web
+        oxen: nx build web
       outputs:
         - dist/web/browser
 
@@ -120,6 +122,11 @@ environments:
   prod:
     # Live worker: johnnyone → https://johnnyone.<account>.workers.dev
     # Deploy: lokal cf worker deploy --env prod (see docs/operations.md)
+  oxen:
+    # Staging for the oxen work — NOT production, and in a different Cloudflare account.
+    # One worker (johnnyone-oxen) serves the web build and the API on this one hostname.
+    # Deploy: lokal cf deploy --env oxen --cf-account static
+    domain: oxen.lokalbase.app
 
 secrets:
   - JWT_SECRET
