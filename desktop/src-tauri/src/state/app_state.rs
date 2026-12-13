@@ -84,7 +84,7 @@ pub struct AppState {
     pub tool_executions: Arc<Mutex<Vec<ToolExecutionRecord>>>,
     /// Currently running CLI subprocesses, keyed by session_id.
     pub active_processes: Arc<Mutex<HashMap<String, CliProcess>>>,
-    /// Plan agents with a turn in flight (`services::plan_agent_tmux::claim_turn`): one turn per
+    /// Plan agents with a turn in flight (`services::plan_agent_pane::claim_turn`): one turn per
     /// plan agent at a time, so a second send can never respawn the pane under a running turn.
     pub plan_agent_turns: Arc<std::sync::Mutex<HashSet<String>>>,
     /// Broadcast channel sender for shutdown signals.

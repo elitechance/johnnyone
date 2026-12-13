@@ -211,13 +211,17 @@ util-linux `script` on PATH; Linux only.
 
 - Files per session, in `$XDG_RUNTIME_DIR/johnnyone-dtach/` (override: `JOHNNYONE_DTACH_DIR`):
   `johnnyone_<sessionId>.sock` (input + resize), `.log` (raw output, kept after the session
-  ends), `.pid`, `.size`.
+  ends), `.pid`, `.size`, and `.done` for a held session whose program has exited.
 - Watch one by hand: `dtach -a <dir>/johnnyone_<sessionId>.sock` (detach by closing the terminal —
   the detach key is disabled so every byte reaches the agent), or `tail -f` the `.log`.
 - The backend is per SESSION, carried by its pane id (`dtach:<name>` vs tmux's `%N`), so tmux
   sessions, attached external tmux sessions and dtach sessions coexist on one host.
-- **Still tmux-only:** plan-chat agents (`plan_agent_tmux.rs`) and the question watcher
-  (`question_watch.rs`) call tmux directly. The question watcher does not see dtach sessions.
+- **Plan-chat agents always run on dtach**, whatever the setting (`plan_agent_pane.rs`,
+  `DtachPanes`). Each agent has one HELD session (kept after a turn exits so the last reply stays
+  readable, like tmux's `remain-on-exit`); a later turn replaces the program and APPENDS to the same
+  log, so earlier turns stay on screen. `dtach` must be installed on every host.
+- **The question watcher reads dtach sessions** through the dtach screen model
+  (`dtach::screen_text`), and still reads any tmux panes left from before the move.
 
 ## Terminal attach path (debugging "stuck attaching")
 

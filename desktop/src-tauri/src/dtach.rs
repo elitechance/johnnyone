@@ -165,6 +165,17 @@ fn shell_quote(arg: &str) -> String {
     format!("'{}'", arg.replace('\'', "'\\''"))
 }
 
+/// How [`create_with`] starts a session.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CreateOptions {
+    /// Keep the existing log and append to it, so a session re-run under the same name keeps its
+    /// history on screen (what tmux's `respawn-pane` gave).
+    pub append: bool,
+    /// Keep the session up after the command exits, marked [`finished`], so its last screen stays
+    /// readable (what tmux's `remain-on-exit` gave). [`kill`] ends it.
+    pub hold: bool,
+}
+
 /// Start `command args…` in `working_dir` under dtach + script, detached.
 pub async fn create(
     name: &str,
@@ -174,9 +185,28 @@ pub async fn create(
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
+    create_with(name, working_dir, command, args, cols, rows, CreateOptions::default()).await
+}
+
+/// Whether a held session's command has exited (see [`CreateOptions::hold`]).
+pub fn finished(name: &str) -> bool {
+    file(name, "done").map(|p| p.exists()).unwrap_or(false)
+}
+
+/// [`create`], with [`CreateOptions`].
+pub async fn create_with(
+    name: &str,
+    working_dir: &str,
+    command: &str,
+    args: &[String],
+    cols: u16,
+    rows: u16,
+    opts: CreateOptions,
+) -> Result<(), String> {
     let sock = file(name, "sock")?;
     let log = file(name, "log")?;
     let pid = file(name, "pid")?;
+    let done = file(name, "done")?;
     let (cols, rows) = (cols.max(20), rows.max(5));
 
     let dir = dir();
@@ -185,7 +215,10 @@ pub async fn create(
     let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     // A dead master leaves its socket behind and dtach refuses to bind over it.
     let _ = std::fs::remove_file(&sock);
-    let _ = std::fs::remove_file(&log);
+    let _ = std::fs::remove_file(&done);
+    if !opts.append {
+        let _ = std::fs::remove_file(&log);
+    }
 
     let inner = std::iter::once(command)
         .chain(args.iter().map(String::as_str))
@@ -195,19 +228,26 @@ pub async fn create(
     // Values go in as positional parameters so no path or command is spliced into shell text.
     // `stty` first: with no client attached the PTY starts 0x0, and `script` copies whatever size
     // it finds at startup to the agent's terminal. `exec` so the recorded pid is `script` itself.
-    const WRAPPER: &str =
-        r#"echo $$ > "$1"; stty rows "$2" cols "$3"; exec script -qf --log-out "$4" -c "$5""#;
+    // A held session runs `script` as a child instead, then marks itself done and idles until
+    // killed (`kill` ends the whole process tree).
+    let script = if opts.append { "script -qfa" } else { "script -qf" };
+    let wrapper = if opts.hold {
+        format!(r#"echo $$ > "$1"; stty rows "$2" cols "$3"; {script} --log-out "$4" -c "$5"; : > "$6"; exec sleep 2147483647"#)
+    } else {
+        format!(r#"echo $$ > "$1"; stty rows "$2" cols "$3"; exec {script} --log-out "$4" -c "$5""#)
+    };
 
     let output = tokio::process::Command::new("dtach")
         .arg("-n")
         .arg(&sock)
         // No detach or suspend characters: every input byte belongs to the agent.
-        .args(["-E", "-z", "-r", "none", "sh", "-c", WRAPPER, "sh"])
+        .args(["-E", "-z", "-r", "none", "sh", "-c", &wrapper, "sh"])
         .arg(&pid)
         .arg(rows.to_string())
         .arg(cols.to_string())
         .arg(&log)
         .arg(&inner)
+        .arg(&done)
         .current_dir(working_dir)
         // The host is often launched without a terminal (or from inside tmux); the agent must see
         // the terminal type the screen model implements.
@@ -226,7 +266,13 @@ pub async fn create(
         });
     }
 
-    screens().lock().unwrap().insert(name.to_string(), Screen::new(rows, cols));
+    {
+        let mut screens = screens().lock().unwrap();
+        // An appended log keeps the screen it already had (or rebuilds it from the log on demand).
+        if !opts.append || !screens.contains_key(name) {
+            screens.insert(name.to_string(), Screen::new(rows, cols));
+        }
+    }
     let _ = std::fs::write(file(name, "size")?, format!("{cols} {rows}"));
 
     // `dtach -n` returns as soon as it has forked; the socket appears a moment later.
@@ -404,6 +450,18 @@ pub fn capture(name: &str, history: u16) -> Result<Capture, String> {
     with_screen(name, |screen| screen.capture(history as usize))
 }
 
+/// The visible screen as plain text, no colour — what `tmux capture-pane -p` gives, for readers
+/// that look for words on the screen (the question watcher).
+pub fn screen_text(name: &str) -> Result<String, String> {
+    if !alive(name) {
+        return Err(format!("dtach session '{name}' is not running"));
+    }
+    with_screen(name, |screen| {
+        screen.parser.screen_mut().set_scrollback(0);
+        screen.parser.screen().contents()
+    })
+}
+
 /// End a session: terminate `script` (which hangs up the agent's terminal), then force whatever
 /// is still alive. `Ok(true)` when a live session was ended.
 pub async fn kill(name: &str) -> Result<bool, String> {
@@ -439,7 +497,7 @@ pub async fn kill(name: &str) -> Result<bool, String> {
     }
 
     // The log is deliberately kept: it is the record of what the agent did.
-    for ext in ["sock", "pid", "size"] {
+    for ext in ["sock", "pid", "size", "done"] {
         let _ = std::fs::remove_file(file(name, ext)?);
     }
     screens().lock().unwrap().remove(name);
@@ -477,11 +535,49 @@ struct Screen {
     parser: vt100::Parser,
     /// How much of the log has been fed to `parser`.
     offset: u64,
+    /// Whether the byte at `offset` starts a line (where `script` writes its banner).
+    line_start: bool,
 }
 
 fn screens() -> &'static Mutex<HashMap<String, Screen>> {
     static SCREENS: OnceLock<Mutex<HashMap<String, Screen>>> = OnceLock::new();
     SCREENS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The line `script` writes into its log each time it starts, which the agent never printed.
+const BANNER: &[u8] = b"Script started on ";
+
+/// Drop every `script` start banner from `data` — one per run, so an appended log (a session
+/// re-run under the same name) has one per run, not only at offset 0. `line_start` says whether
+/// `data[0]` begins a line. Returns the bytes to feed and how many of `data` were consumed: a
+/// banner still being written stops consumption in front of it, to be taken up on the next call.
+fn strip_banners(data: &[u8], line_start: bool) -> (Vec<u8>, usize) {
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0;
+    let mut at_start = line_start;
+    while i < data.len() {
+        if at_start {
+            let rest = &data[i..];
+            let n = rest.len().min(BANNER.len());
+            if rest[..n] == BANNER[..n] {
+                match rest.iter().position(|b| *b == b'\n') {
+                    Some(end) if n == BANNER.len() => {
+                        i += end + 1;
+                        continue;
+                    }
+                    // Too short to tell yet, or the banner's line is not finished.
+                    _ if n < BANNER.len() || !rest.contains(&b'\n') => return (out, i),
+                    _ => {}
+                }
+            }
+        }
+        // Copy through the end of this line.
+        let end = data[i..].iter().position(|b| *b == b'\n').map(|p| i + p + 1).unwrap_or(data.len());
+        out.extend_from_slice(&data[i..end]);
+        at_start = data[end - 1] == b'\n';
+        i = end;
+    }
+    (out, i)
 }
 
 /// Run `f` on a session's screen model after bringing it up to date with the log.
@@ -509,7 +605,7 @@ fn with_screen<R>(name: &str, f: impl FnOnce(&mut Screen) -> R) -> Result<R, Str
 
 impl Screen {
     fn new(rows: u16, cols: u16) -> Self {
-        Self { parser: vt100::Parser::new(rows, cols, SCROLLBACK_LINES), offset: 0 }
+        Self { parser: vt100::Parser::new(rows, cols, SCROLLBACK_LINES), offset: 0, line_start: true }
     }
 
     /// Feed the parser whatever the log gained since the last call.
@@ -536,17 +632,12 @@ impl Screen {
         let mut bytes = Vec::with_capacity((len - self.offset) as usize);
         file.take(len - self.offset).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
 
-        let mut data = bytes.as_slice();
-        if self.offset == 0 && data.starts_with(b"Script started on") {
-            // `script` opens its log with a one-line banner that the agent never printed.
-            match data.iter().position(|b| *b == b'\n') {
-                Some(end) => data = &data[end + 1..],
-                // Banner still being written; take it up on the next call.
-                None => return Ok(()),
-            }
+        let (feed, consumed) = strip_banners(&bytes, self.line_start);
+        self.parser.process(&feed);
+        if consumed > 0 {
+            self.line_start = bytes[consumed - 1] == b'\n';
         }
-        self.parser.process(data);
-        self.offset += bytes.len() as u64;
+        self.offset += consumed as u64;
         Ok(())
     }
 
@@ -866,6 +957,63 @@ mod tests {
         assert!(!live_names().contains(&name));
         assert!(capture(&name, 0).is_err(), "a dead session is an error, as a dead tmux pane is");
         assert!(!kill(&name).await.unwrap(), "killing again is a no-op");
+        let _ = std::fs::remove_file(log_path(&name).unwrap());
+    }
+
+    #[test]
+    fn every_script_banner_is_dropped_not_only_the_first() {
+        let log = b"Script started on A [COMMAND=\"x\"]\none\r\n\nScript done on A [COMMAND_EXIT_CODE=\"0\"]\nScript started on B [COMMAND=\"y\"]\ntwo";
+        let (feed, used) = strip_banners(log, true);
+        assert_eq!(used, log.len());
+        let text = String::from_utf8(feed).unwrap();
+        assert!(!text.contains("Script started"), "{text:?}");
+        assert!(text.contains("one") && text.ends_with("two"));
+        // Mid-line text that merely contains the words is the agent's, and stays.
+        let (feed, _) = strip_banners(b"echo Script started on x\n", true);
+        assert_eq!(feed, b"echo Script started on x\n");
+        let (feed, _) = strip_banners(b"Script started on x\n", false);
+        assert_eq!(feed, b"Script started on x\n");
+    }
+
+    #[test]
+    fn a_banner_still_being_written_waits_for_its_line() {
+        let (feed, used) = strip_banners(b"one\nScript sta", true);
+        assert_eq!((feed.as_slice(), used), (&b"one\n"[..], 4));
+        let (feed, used) = strip_banners(b"one\nScript started on 2026", true);
+        assert_eq!((feed.as_slice(), used), (&b"one\n"[..], 4));
+    }
+
+    #[tokio::test]
+    async fn a_held_session_outlives_its_program_and_an_appended_run_keeps_history() {
+        if !dtach_available() {
+            eprintln!("dtach not installed; skipping");
+            return;
+        }
+        let name = format!("j1test_{}", uuid::Uuid::new_v4());
+        let cwd = std::env::temp_dir().to_string_lossy().to_string();
+        let held = CreateOptions { append: true, hold: true };
+        create_with(&name, &cwd, "sh", &["-c".into(), "echo first-run".into()], 80, 24, held).await.unwrap();
+        wait_for(&name, "first-run").await;
+        for _ in 0..100 {
+            if finished(&name) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(finished(&name), "the program exited");
+        assert!(alive(&name), "but the session is kept, so its screen stays readable");
+
+        // A second run under the same name: the first run's output is still on screen.
+        kill(&name).await.unwrap();
+        create_with(&name, &cwd, "sh", &["-c".into(), "echo second-run; sleep 30".into()], 80, 24, held).await.unwrap();
+        wait_for(&name, "second-run").await;
+        assert!(!finished(&name), "the second run is still going");
+        let screen = capture(&name, 100).unwrap().content;
+        assert!(screen.contains("first-run"), "history lost: {screen:?}");
+        assert!(!screen.contains("Script started"), "{screen:?}");
+
+        assert!(kill(&name).await.unwrap());
+        assert!(!alive(&name) && !finished(&name));
         let _ = std::fs::remove_file(log_path(&name).unwrap());
     }
 }

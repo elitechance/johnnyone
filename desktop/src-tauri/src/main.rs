@@ -8,7 +8,7 @@ use johnnyone_desktop_lib::paths::default_db_path;
 use johnnyone_desktop_lib::services::agent_plans;
 use johnnyone_desktop_lib::services::agent_reaper;
 use johnnyone_desktop_lib::services::brief_store;
-use johnnyone_desktop_lib::services::plan_agent_tmux;
+use johnnyone_desktop_lib::services::plan_agent_pane;
 use johnnyone_desktop_lib::services::provider_preflight;
 use johnnyone_desktop_lib::services::question_watch;
 use johnnyone_desktop_lib::services::relay;
@@ -19,12 +19,12 @@ use tracing_subscriber::EnvFilter;
 
 fn main() {
     // The plan agent's tmux pane pipes its turn's stream-json through this binary to render a
-    // human-readable view (`plan_agent_tmux::run_view_filter`). Handled before anything else: no
+    // human-readable view (`plan_agent_pane::run_view_filter`). Handled before anything else: no
     // logging, no DB, no Tauri.
     // `args_os`: a non-UTF-8 argv must never panic here. The probe is the script's handshake
-    // (`plan_agent_tmux::PROBE_TOKEN`) before it execs this binary as the viewer.
+    // (`plan_agent_pane::PROBE_TOKEN`) before it execs this binary as the viewer.
     {
-        use johnnyone_desktop_lib::services::plan_agent_tmux::{run_view_filter, PROBE_FLAG, PROBE_TOKEN, VIEW_FLAG};
+        use johnnyone_desktop_lib::services::plan_agent_pane::{run_view_filter, PROBE_FLAG, PROBE_TOKEN, VIEW_FLAG};
         let first = std::env::args_os().nth(1);
         if first.as_deref() == Some(std::ffi::OsStr::new(PROBE_FLAG)) {
             println!("{PROBE_TOKEN}");
@@ -173,7 +173,7 @@ fn main() {
 
             // Plan agent turns the previous engine died while following (no exit sidecar, never
             // settled): kill a still-running one, record "interrupted by an engine restart".
-            plan_agent_tmux::spawn_restart_reconcile(app_state.clone());
+            plan_agent_pane::spawn_restart_reconcile(app_state.clone());
 
             // Plans tab (00/08): every 60 s, start each queued briefing whose conflicting
             // initiatives have finished (`brief_store::release_queued_briefs` → `accept_brief`).

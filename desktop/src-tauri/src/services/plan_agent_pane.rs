@@ -1,8 +1,9 @@
-//! The plan agent runs VISIBLY in tmux (user decision 2026-11-23, D1), while its structured
-//! stream-json stays the only data path.
+//! The plan agent runs VISIBLY in a terminal (user decision 2026-11-23, D1), while its structured
+//! stream-json stays the only data path. The terminal is a dtach session (moved off tmux
+//! 2026-12-09); see [`DtachPanes`].
 //!
-//! One tmux session per plan agent, `johnnyone_<sessionId>` (a J1-owned name, so the PR #75 retire
-//! and orphan-sweep rules apply). Each chat turn runs inside that session's pane as a generated
+//! One dtach session per plan agent, `johnnyone_<sessionId>` (a J1-owned name, so the PR #75
+//! retire and orphan-sweep rules apply). Each chat turn runs inside that session as a generated
 //! script `<plan>/plan-agent/turns/<n>.sh`:
 //!
 //! ```text
@@ -24,7 +25,7 @@
 //! - The pane shows a human-readable live view ([`view_lines`], run as the engine binary's
 //!   `--plan-agent-view` filter).
 //!
-//! tmux is reached through the [`TmuxRunner`] seam so tests never touch a tmux server.
+//! The terminal is reached through the [`PaneHost`] seam so tests never start a real session.
 
 use crate::providers::cli_runner::{self, CliProcess, ExternalTurn, StopFuture};
 use crate::providers::{ChunkType, CliSpawnConfig, StreamChunk};
@@ -68,27 +69,51 @@ const POLL: Duration = Duration::from_millis(200);
 /// Poll rounds between pane-liveness checks (a pane killed mid-turn writes no exit sidecar).
 const LIVENESS_EVERY: u32 = 10;
 
-/// Boxed future returned by [`TmuxRunner::run`].
-pub type TmuxFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>>;
+/// Boxed future returned by [`PaneHost`].
+pub type PaneFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>> + Send + 'a>>;
 
-/// The one tmux seam: run `tmux <args>` and return stdout. Production uses [`LiveTmux`]; tests use
-/// a recording fake, so no test depends on a tmux server.
-pub trait TmuxRunner: Send + Sync {
-    fn run(&self, args: Vec<String>) -> TmuxFuture<'_>;
+/// The one terminal seam, by session name. Production uses [`DtachPanes`]; tests use a recording
+/// fake, so no test starts a real session.
+pub trait PaneHost: Send + Sync {
+    /// `Some(finished)` when the session `name` exists (`finished`: its program has exited and it
+    /// is only being kept for its screen), `None` when it does not. `Err` is a hiccup, not an
+    /// answer.
+    fn pane<'a>(&'a self, name: &'a str) -> PaneFuture<'a, Option<bool>>;
+    /// Make `argv` the program of session `name`: start the session, or end whatever it runs and
+    /// start `argv` in its place, keeping its history on screen.
+    fn run<'a>(&'a self, name: &'a str, cwd: &'a str, argv: &'a [String]) -> PaneFuture<'a, ()>;
 }
 
-/// The real tmux (`terminal::run_tmux`).
-pub struct LiveTmux;
+/// The pane size a plan agent's session starts at.
+const PANE_COLS: u16 = 120;
+const PANE_ROWS: u16 = 36;
 
-impl TmuxRunner for LiveTmux {
-    fn run(&self, args: Vec<String>) -> TmuxFuture<'_> {
-        Box::pin(crate::terminal::run_tmux(args))
+/// The real terminal: one dtach session per plan agent, created HELD (kept after the turn exits,
+/// so the last reply stays readable — tmux's `remain-on-exit`) and APPENDING (a later turn keeps
+/// the earlier ones on screen — tmux's `respawn-pane`).
+pub struct DtachPanes;
+
+impl PaneHost for DtachPanes {
+    fn pane<'a>(&'a self, name: &'a str) -> PaneFuture<'a, Option<bool>> {
+        Box::pin(async move { Ok(crate::dtach::alive(name).then(|| crate::dtach::finished(name))) })
+    }
+
+    fn run<'a>(&'a self, name: &'a str, cwd: &'a str, argv: &'a [String]) -> PaneFuture<'a, ()> {
+        Box::pin(async move {
+            let (command, args) = argv.split_first().ok_or("empty pane command")?;
+            if crate::dtach::alive(name) {
+                crate::dtach::kill(name).await?;
+            }
+            let cwd = if cwd.is_empty() { std::env::var("HOME").unwrap_or_else(|_| "/".to_string()) } else { cwd.to_string() };
+            let opts = crate::dtach::CreateOptions { append: true, hold: true };
+            crate::dtach::create_with(name, &cwd, command, args, PANE_COLS, PANE_ROWS, opts).await
+        })
     }
 }
 
 // ───────────────────────────── pure parts ─────────────────────────────
 
-/// The plan agent's tmux session name: `johnnyone_<sessionId>` (the same derivation every J1 pane
+/// The plan agent's session name: `johnnyone_<sessionId>` (the same derivation every J1 pane
 /// uses, so `owned_session_id_from_tmux_name` and the orphan sweep recognise it).
 pub fn pane_session_name(session_id: &str) -> String {
     crate::terminal::tmux_session_name(session_id)
@@ -236,43 +261,14 @@ pub fn turn_script(cfg: &CliSpawnConfig, paths: &TurnPaths, viewer: &Viewer) -> 
     s
 }
 
-/// The pane's command: `sh <script>` (two argv words; tmux execs them directly, no shell string).
+/// The pane's command: `sh <script>` (two argv words, run directly, no shell string).
 pub fn pane_argv(paths: &TurnPaths) -> Vec<String> {
     vec!["sh".to_string(), paths.script.to_string_lossy().to_string()]
 }
 
-/// `new-session` for the first turn, chained with `remain-on-exit on` so the turn's output stays
-/// visible after it ends (the next turn respawns the dead pane).
-pub fn new_session_args(name: &str, cwd: &str, argv: &[String]) -> Vec<String> {
-    let mut a: Vec<String> = ["new-session", "-d", "-s", name, "-x", "120", "-y", "36"].iter().map(|s| s.to_string()).collect();
-    if !cwd.is_empty() {
-        a.push("-c".to_string());
-        a.push(cwd.to_string());
-    }
-    a.extend(argv.iter().cloned());
-    a.extend([";", "set-option", "-w", "-t", &format!("={name}:"), "remain-on-exit", "on"].iter().map(|s| s.to_string()));
-    a
-}
-
-/// `respawn-pane -k` for a later turn (kills a leftover process, keeps the pane's history).
-pub fn respawn_args(pane_id: &str, argv: &[String]) -> Vec<String> {
-    let mut a = vec!["respawn-pane".to_string(), "-k".to_string(), "-t".to_string(), pane_id.to_string()];
-    a.extend(argv.iter().cloned());
-    a
-}
-
-/// The `list-panes -a` format the pane lookups parse.
-pub const PANES_FORMAT: &str = "#{pane_id}\t#{pane_dead}\t#{session_name}";
-
-/// `(pane_id, dead)` of the first pane of EXACTLY `name` out of a [`PANES_FORMAT`] listing.
-pub fn pane_of(listing: &str, name: &str) -> Option<(String, bool)> {
-    listing.lines().find_map(|line| {
-        let mut p = line.splitn(3, '\t');
-        let id = p.next()?.trim();
-        let dead = p.next()?.trim() == "1";
-        let n = p.next()?.trim_end_matches(['\r', '\n']);
-        (n == name && !id.is_empty()).then(|| (id.to_string(), dead))
-    })
+/// The pane command that ends a running turn with a one-line `notice` on screen.
+pub fn notice_argv(notice: &str) -> Vec<String> {
+    vec!["printf".to_string(), "%s\\n".to_string(), notice.to_string()]
 }
 
 /// The chat error for a turn that ended without a `result` event.
@@ -449,10 +445,10 @@ pub fn engine_viewer() -> Viewer {
 
 // ───────────────────────────── the turn ─────────────────────────────
 
-/// Write turn `n`'s files (0600 in the 0700 `turns/` dir) and start it in the pane: a new
-/// `johnnyone_<sid>` session on the first turn, `respawn-pane` on later ones. Returns the paths.
+/// Write turn `n`'s files (0600 in the 0700 `turns/` dir) and run it as the `johnnyone_<sid>`
+/// session's program (started on the first turn, replaced on later ones). Returns the paths.
 pub async fn start_turn(
-    tmux: &dyn TmuxRunner,
+    panes: &dyn PaneHost,
     session_id: &str,
     dir: &Path,
     cfg: CliSpawnConfig,
@@ -476,16 +472,8 @@ pub async fn start_turn(
     let argv = pane_argv(&paths);
     // Log the pane command (paths only — the token is never in it, pinned by
     // `turn_command_never_contains_token`).
-    tracing::info!(%session_id, tmux = %name, argv = ?argv, "plan agent turn in tmux");
-    let listing = tmux.run(vec!["list-panes".into(), "-a".into(), "-F".into(), PANES_FORMAT.into()]).await.unwrap_or_default();
-    match pane_of(&listing, &name) {
-        Some((pane_id, _)) => {
-            tmux.run(respawn_args(&pane_id, &argv)).await?;
-        }
-        None => {
-            tmux.run(new_session_args(&name, &cfg.working_directory, &argv)).await?;
-        }
-    }
+    tracing::info!(%session_id, pane = %name, argv = ?argv, "plan agent turn in its pane");
+    panes.run(&name, &cfg.working_directory, &argv).await?;
     Ok(paths)
 }
 
@@ -599,7 +587,7 @@ fn error_chunk(message: String) -> StreamChunk {
 /// - the pane gone/dead with no exit sidecar (killed) → one Error chunk;
 /// - `cancel` set (Stop / retire) → the channel just closes.
 pub async fn tail_turn<F>(
-    tmux: Arc<dyn TmuxRunner>,
+    panes: Arc<dyn PaneHost>,
     pane_name: String,
     paths: TurnPaths,
     parse_line: F,
@@ -643,10 +631,8 @@ pub async fn tail_turn<F>(
         }
         round += 1;
         if round % LIVENESS_EVERY == 0 {
-            let listing = tmux
-                .run(vec!["list-panes".into(), "-a".into(), "-F".into(), PANES_FORMAT.into()])
-                .await;
-            // Only a successful listing that lacks the pane (or shows it dead) counts: a tmux
+            let pane = panes.pane(&pane_name).await;
+            // Only a successful answer that lacks the pane (or shows it finished) counts: a
             // hiccup is not a crash. The pane belongs to THIS turn only while no newer turn's
             // script exists — a newer turn means this one was superseded.
             let superseded = paths
@@ -655,8 +641,8 @@ pub async fn tail_turn<F>(
                 .map(|d| next_turn_number(d) > paths.n + 1)
                 .unwrap_or(false);
             let gone = superseded
-                || match &listing {
-                    Ok(l) => pane_of(l, &pane_name).map(|(_, dead)| dead).unwrap_or(true),
+                || match &pane {
+                    Ok(state) => state.unwrap_or(true),
                     Err(_) => false,
                 };
             if gone && read_exit(&paths.exit).is_none() {
@@ -680,10 +666,10 @@ pub async fn tail_turn<F>(
     }
 }
 
-/// The in-flight turn as an [`ExternalTurn`]: Stop/retire cancels the tail and kills the pane's
-/// process (`respawn-pane -k` with a fixed notice, so the pane's history stays readable).
+/// The in-flight turn as an [`ExternalTurn`]: Stop/retire cancels the tail and replaces the pane's
+/// program with a fixed notice (the pane's history stays readable).
 pub struct PaneTurn {
-    tmux: Arc<dyn TmuxRunner>,
+    panes: Arc<dyn PaneHost>,
     pane_name: String,
     cancel: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
@@ -693,13 +679,8 @@ impl ExternalTurn for PaneTurn {
     fn stop(&mut self) -> StopFuture<'_> {
         Box::pin(async move {
             self.cancel.store(true, Ordering::SeqCst);
-            let listing = self
-                .tmux
-                .run(vec!["list-panes".into(), "-a".into(), "-F".into(), PANES_FORMAT.into()])
-                .await?;
-            if let Some((pane_id, false)) = pane_of(&listing, &self.pane_name) {
-                let notice = vec!["printf".to_string(), "%s\\n".to_string(), "── turn stopped by J1 ──".to_string()];
-                self.tmux.run(respawn_args(&pane_id, &notice)).await?;
+            if let Some(false) = self.panes.pane(&self.pane_name).await? {
+                self.panes.run(&self.pane_name, "", &notice_argv("── turn stopped by J1 ──")).await?;
             }
             Ok(())
         })
@@ -713,7 +694,7 @@ impl ExternalTurn for PaneTurn {
 /// Start a plan-agent turn in its pane and follow its jsonl: the same `(CliProcess, Receiver)`
 /// contract as `cli_runner::spawn_cli`, so the chat paths consume it unchanged.
 pub async fn spawn_turn_with<F>(
-    tmux: Arc<dyn TmuxRunner>,
+    panes: Arc<dyn PaneHost>,
     session_id: &str,
     dir: &Path,
     cfg: CliSpawnConfig,
@@ -725,15 +706,15 @@ pub async fn spawn_turn_with<F>(
 where
     F: Fn(&str) -> Option<StreamChunk> + Send + Sync + 'static,
 {
-    let paths = start_turn(tmux.as_ref(), session_id, dir, cfg, viewer).await?;
+    let paths = start_turn(panes.as_ref(), session_id, dir, cfg, viewer).await?;
     let (tx, rx) = mpsc::channel::<StreamChunk>(256);
     let cancel = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
     let pane_name = pane_session_name(session_id);
     {
-        let (tmux, pane_name, paths, cancel, done) = (tmux.clone(), pane_name.clone(), paths.clone(), cancel.clone(), done.clone());
+        let (panes, pane_name, paths, cancel, done) = (panes.clone(), pane_name.clone(), paths.clone(), cancel.clone(), done.clone());
         tokio::spawn(async move {
-            tail_turn(tmux, pane_name, paths.clone(), parse_line, tx, cancel, poll).await;
+            tail_turn(panes, pane_name, paths.clone(), parse_line, tx, cancel, poll).await;
             // This engine followed the turn to its end: the restart reconcile must leave it alone.
             let _ = write_new_private(&paths.settled, b"tail\n");
             done.store(true, Ordering::SeqCst);
@@ -741,12 +722,12 @@ where
             drop(slot);
         });
     }
-    let turn = PaneTurn { tmux, pane_name, cancel, done };
+    let turn = PaneTurn { panes, pane_name, cancel, done };
     Ok((CliProcess::external(Box::new(turn), session_id.to_string()), rx, paths))
 }
 
 /// The chat paths' one spawn call: a plan-agent turn (`plan_slot` = the turn slot the chat path
-/// claimed BEFORE storing anything) runs in its tmux pane; every other turn is the unchanged
+/// claimed BEFORE storing anything) runs in its pane; every other turn is the unchanged
 /// headless `spawn_cli`.
 pub async fn spawn_chat_turn<F>(
     state: &AppState,
@@ -758,13 +739,13 @@ pub async fn spawn_chat_turn<F>(
 where
     F: Fn(&str) -> Option<StreamChunk> + Send + Sync + 'static,
 {
-    spawn_chat_turn_with(state, Arc::new(LiveTmux), config, session_id, parse_line, plan_slot).await
+    spawn_chat_turn_with(state, Arc::new(DtachPanes), config, session_id, parse_line, plan_slot).await
 }
 
-/// [`spawn_chat_turn`] with an explicit tmux (tests pass a fake).
+/// [`spawn_chat_turn`] with an explicit pane host (tests pass a fake).
 pub(crate) async fn spawn_chat_turn_with<F>(
     state: &AppState,
-    tmux: Arc<dyn TmuxRunner>,
+    panes: Arc<dyn PaneHost>,
     config: CliSpawnConfig,
     session_id: String,
     parse_line: F,
@@ -775,7 +756,7 @@ where
 {
     match plan_slot {
         None => cli_runner::spawn_cli(config, session_id, parse_line).await,
-        Some(slot) => spawn_plan_agent_turn_with(state, tmux, config, session_id, parse_line, Some(slot)).await,
+        Some(slot) => spawn_plan_agent_turn_with(state, panes, config, session_id, parse_line, Some(slot)).await,
     }
 }
 
@@ -783,7 +764,7 @@ where
 /// it before storing the user message, F-2-19); `None` claims it here.
 pub(crate) async fn spawn_plan_agent_turn_with<F>(
     state: &AppState,
-    tmux: Arc<dyn TmuxRunner>,
+    panes: Arc<dyn PaneHost>,
     config: CliSpawnConfig,
     session_id: String,
     parse_line: F,
@@ -804,7 +785,7 @@ where
     let store = settings_service::resolve_initiatives_dir(state);
     let dir = turns_dir(&store, &initiative_id)?;
     let (process, rx, _) =
-        spawn_turn_with(tmux, &session_id, &dir, config, &engine_viewer(), parse_line, POLL, Some(slot)).await?;
+        spawn_turn_with(panes, &session_id, &dir, config, &engine_viewer(), parse_line, POLL, Some(slot)).await?;
     // Record the pane name on the row (the Raw view and the sweep key off `johnnyone_<sid>`).
     let name = pane_session_name(&session_id);
     let _ = state.db.with_conn(|conn| {
@@ -834,7 +815,7 @@ const INTERRUPTED_NOTICE: &str = "── turn interrupted by an engine restart �
 pub struct InterruptedTurn {
     pub session_id: String,
     pub n: u32,
-    /// The pane was still running the turn and was killed (`respawn-pane -k`).
+    /// The pane was still running the turn and was killed (its program replaced by a notice).
     pub killed: bool,
 }
 
@@ -842,7 +823,7 @@ pub struct InterruptedTurn {
 /// has a script and `<n>.started` but neither `<n>.exit` nor `<n>.settled` (the previous engine
 /// died while following it). A turn without `<n>.started` came from an older binary and is only
 /// settled, silently.
-/// - pane alive → kill the turn with `respawn-pane -k` and a fixed notice (chosen over
+/// - pane alive → kill the turn by replacing it with a fixed notice (chosen over
 ///   re-attaching a tail: the chat request that was waiting for the reply died with the engine, so
 ///   nobody would read a re-attached stream, and the token must not keep a headless turn alive);
 /// - pane dead or gone → nothing to kill.
@@ -852,7 +833,7 @@ pub struct InterruptedTurn {
 /// session's last message — and `<n>.settled` is written so a later start never records it twice.
 /// The turn files stay in place; slots are in-memory, so there is nothing to release. The reconcile
 /// holds the session's turn slot while it works, so it can never touch a turn this engine started.
-pub(crate) async fn reconcile_interrupted_turns_with(state: &AppState, tmux: &dyn TmuxRunner) -> Vec<InterruptedTurn> {
+pub(crate) async fn reconcile_interrupted_turns_with(state: &AppState, panes: &dyn PaneHost) -> Vec<InterruptedTurn> {
     let agents: Vec<(String, String)> = state
         .db
         .with_conn(|conn| {
@@ -877,7 +858,6 @@ pub(crate) async fn reconcile_interrupted_turns_with(state: &AppState, tmux: &dy
         });
     let store = settings_service::resolve_initiatives_dir(state);
     let mut out = Vec::new();
-    let mut listing: Option<String> = None;
     for (initiative_id, session_id) in agents {
         let Ok(dir) = turns_dir(&store, &initiative_id) else { continue };
         let n = next_turn_number(&dir).saturating_sub(1);
@@ -894,21 +874,15 @@ pub(crate) async fn reconcile_interrupted_turns_with(state: &AppState, tmux: &dy
         if next_turn_number(&dir) != n + 1 {
             continue; // a newer turn appeared meanwhile
         }
-        if listing.is_none() {
-            listing = Some(
-                tmux.run(vec!["list-panes".into(), "-a".into(), "-F".into(), PANES_FORMAT.into()])
-                    .await
-                    .unwrap_or_default(),
-            );
-        }
-        let pane = pane_of(listing.as_deref().unwrap_or(""), &pane_session_name(&session_id));
+        let name = pane_session_name(&session_id);
+        // Running = the session exists and its program has not exited.
+        let running = matches!(panes.pane(&name).await, Ok(Some(false)));
         if legacy {
             // Started by an older binary that never wrote `.settled` (its Stop/timeout looks the
             // same as a crash): record NOTHING (G-1-7). A pane still running it is killed
             // silently (G-2-16) so a headless turn cannot outlive the restart; then it is settled.
-            if let Some((pane_id, false)) = pane {
-                let notice = vec!["printf".to_string(), "%s\\n".to_string(), LEGACY_NOTICE.to_string()];
-                if let Err(error) = tmux.run(respawn_args(&pane_id, &notice)).await {
+            if running {
+                if let Err(error) = panes.run(&name, "", &notice_argv(LEGACY_NOTICE)).await {
                     tracing::warn!(%session_id, %error, "plan agent restart reconcile: legacy kill failed; will retry next start");
                     continue;
                 }
@@ -917,9 +891,8 @@ pub(crate) async fn reconcile_interrupted_turns_with(state: &AppState, tmux: &dy
             continue;
         }
         let mut killed = false;
-        if let Some((pane_id, false)) = pane {
-            let notice = vec!["printf".to_string(), "%s\\n".to_string(), INTERRUPTED_NOTICE.to_string()];
-            match tmux.run(respawn_args(&pane_id, &notice)).await {
+        if running {
+            match panes.run(&name, "", &notice_argv(INTERRUPTED_NOTICE)).await {
                 Ok(_) => killed = true,
                 Err(error) => {
                     tracing::warn!(%session_id, %error, "plan agent restart reconcile: kill failed; will retry next start");
@@ -968,50 +941,52 @@ fn record_interrupted(state: &AppState, session_id: &str) -> Result<(), String> 
     })
 }
 
-/// Run the reconcile once at engine start against the real tmux.
+/// Run the reconcile once at engine start against the real panes.
 pub fn spawn_restart_reconcile(state: AppState) {
     // `tauri::async_runtime::spawn`: called from Tauri's `setup` (no tokio reactor entered).
     tauri::async_runtime::spawn(async move {
-        let done = reconcile_interrupted_turns_with(&state, &LiveTmux).await;
+        let done = reconcile_interrupted_turns_with(&state, &DtachPanes).await;
         tracing::info!(interrupted = done.len(), "plan agent restart reconcile");
     });
 }
 
-/// The recording tmux fake shared by this module's and `plan_agent`'s tests.
+/// The recording pane fake shared by this module's and `plan_agent`'s tests.
 #[cfg(test)]
 pub(crate) mod fake {
-    use super::{TmuxFuture, TmuxRunner};
+    use super::{PaneFuture, PaneHost};
     use std::sync::Mutex;
 
-    /// A fake tmux: records every call; `list-panes` answers from `panes` (one PANES_FORMAT
-    /// listing). Spawns nothing.
+    /// A fake pane host. Records `["run", name, cwd, argv…]` per [`PaneHost::run`]; answers
+    /// [`PaneHost::pane`] from `panes` (`(name, finished)`). Starts nothing.
     #[derive(Default)]
-    pub(crate) struct FakeTmux {
+    pub(crate) struct FakePanes {
         calls: Mutex<Vec<Vec<String>>>,
-        panes: Mutex<String>,
+        panes: Mutex<Vec<(String, bool)>>,
     }
 
-    impl TmuxRunner for FakeTmux {
-        fn run(&self, args: Vec<String>) -> TmuxFuture<'_> {
-            self.calls.lock().unwrap().push(args.clone());
-            let out = if args.first().map(String::as_str) == Some("list-panes") {
-                self.panes.lock().unwrap().clone()
-            } else {
-                String::new()
-            };
-            Box::pin(async move { Ok(out) })
+    impl PaneHost for FakePanes {
+        fn pane<'a>(&'a self, name: &'a str) -> PaneFuture<'a, Option<bool>> {
+            let found = self.panes.lock().unwrap().iter().find(|(n, _)| n == name).map(|(_, f)| *f);
+            Box::pin(async move { Ok(found) })
+        }
+
+        fn run<'a>(&'a self, name: &'a str, cwd: &'a str, argv: &'a [String]) -> PaneFuture<'a, ()> {
+            let mut call = vec!["run".to_string(), name.to_string(), cwd.to_string()];
+            call.extend(argv.iter().cloned());
+            self.calls.lock().unwrap().push(call);
+            Box::pin(async move { Ok(()) })
         }
     }
 
-    impl FakeTmux {
+    impl FakePanes {
         pub(crate) fn calls(&self) -> Vec<Vec<String>> {
             self.calls.lock().unwrap().clone()
         }
-        pub(crate) fn set_panes(&self, s: &str) {
-            *self.panes.lock().unwrap() = s.to_string();
+        /// The sessions that exist: `(name, finished)`.
+        pub(crate) fn set_panes(&self, panes: &[(&str, bool)]) {
+            *self.panes.lock().unwrap() = panes.iter().map(|(n, f)| (n.to_string(), *f)).collect();
         }
     }
-
 }
 
 // ───────────────────────────── tests ─────────────────────────────
@@ -1024,7 +999,7 @@ mod tests {
     use crate::services::plan_mcp::fixture::{plan, use_store};
     use crate::test_support::{test_state, tmp_dir};
 
-    use super::fake::FakeTmux;
+    use super::fake::FakePanes;
 
     const FAST: Duration = Duration::from_millis(5);
 
@@ -1069,38 +1044,66 @@ mod tests {
         assert_eq!(crate::terminal::owned_session_id_from_tmux_name(&pane_session_name(&id)), Some(id));
     }
 
+    /// The real host on a real dtach: a pane is absent, then running, then finished-but-kept, and a
+    /// later run replaces the program while the earlier output stays on screen.
     #[tokio::test]
-    async fn first_turn_creates_session_later_turns_respawn() {
-        let dir = tmp_dir("pat-turns").join("turns");
-        let tmux = FakeTmux::default();
-        let sid = uuid::Uuid::new_v4().to_string();
-        let name = format!("johnnyone_{sid}");
-        let p1 = start_turn(&tmux, &sid, &dir, plain_cfg("one"), &nv("/bin/viewer")).await.unwrap();
-        assert_eq!(p1.n, 1);
-        let calls = tmux.calls();
-        let new = calls.iter().find(|c| c[0] == "new-session").expect("new-session");
-        assert_eq!(new[3], name);
-        let semi = new.iter().position(|a| a == ";").unwrap();
-        assert_eq!(&new[semi - 2..semi], &["sh".to_string(), p1.script.to_string_lossy().to_string()]);
-        assert_eq!(&new[semi + 1..], &["set-option", "-w", "-t", &format!("={name}:"), "remain-on-exit", "on"]);
-        // The pane now exists (dead after turn 1): turn 2 respawns it, never a second session.
-        tmux.set_panes(&format!("%7\t1\t{name}\n%3\t0\tj1\n"));
-        let p2 = start_turn(&tmux, &sid, &dir, plain_cfg("two"), &nv("/bin/viewer")).await.unwrap();
-        assert_eq!(p2.n, 2);
-        let calls = tmux.calls();
-        assert_eq!(calls.iter().filter(|c| c[0] == "new-session").count(), 1);
-        let respawn = calls.iter().find(|c| c[0] == "respawn-pane").unwrap();
-        assert_eq!(respawn, &respawn_args("%7", &pane_argv(&p2)));
-        // Nothing ever targets a non-J1 session.
-        assert!(calls.iter().flatten().all(|a| !a.contains("=j1") && a != "%3"));
+    async fn dtach_panes_hold_a_finished_turn_and_replace_it() {
+        if std::process::Command::new("dtach").arg("--help").output().is_err() {
+            eprintln!("dtach not installed; skipping");
+            return;
+        }
+        let name = format!("j1test_{}", uuid::Uuid::new_v4());
+        let host = DtachPanes;
+        assert_eq!(host.pane(&name).await.unwrap(), None);
+        let argv = |s: &str| vec!["sh".to_string(), "-c".to_string(), s.to_string()];
+        host.run(&name, "", &argv("echo turn-one")).await.unwrap();
+        let mut state = None;
+        for _ in 0..150 {
+            state = host.pane(&name).await.unwrap();
+            if state == Some(true) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(state, Some(true), "a finished turn is kept, marked finished");
+        host.run(&name, "", &argv("echo turn-two; sleep 30")).await.unwrap();
+        assert_eq!(host.pane(&name).await.unwrap(), Some(false), "the next turn is running");
+        let mut screen = String::new();
+        for _ in 0..150 {
+            screen = crate::dtach::capture(&name, 100).map(|c| c.content).unwrap_or_default();
+            if screen.contains("turn-two") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(screen.contains("turn-one") && screen.contains("turn-two"), "{screen:?}");
+        crate::dtach::kill(&name).await.unwrap();
+        assert_eq!(host.pane(&name).await.unwrap(), None);
+        let _ = std::fs::remove_file(crate::dtach::log_path(&name).unwrap());
     }
 
-    #[test]
-    fn pane_of_matches_exact_name_only() {
-        let l = "%1\t0\tjohnnyone_abc-1\n%2\t1\tjohnnyone_abc\n%3\t0\tj1\n";
-        assert_eq!(pane_of(l, "johnnyone_abc"), Some(("%2".into(), true)));
-        assert_eq!(pane_of(l, "johnnyone_ab"), None);
-        assert_eq!(pane_of(l, "j1"), Some(("%3".into(), false)));
+    #[tokio::test]
+    async fn every_turn_runs_as_the_agents_own_session() {
+        let dir = tmp_dir("pat-turns").join("turns");
+        let panes = FakePanes::default();
+        let sid = uuid::Uuid::new_v4().to_string();
+        let name = format!("johnnyone_{sid}");
+        let p1 = start_turn(&panes, &sid, &dir, plain_cfg("one"), &nv("/bin/viewer")).await.unwrap();
+        assert_eq!(p1.n, 1);
+        let calls = panes.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(&calls[0][..2], &["run".to_string(), name.clone()]);
+        assert_eq!(&calls[0][3..], pane_argv(&p1).as_slice());
+        // The session now exists (finished after turn 1): turn 2 runs in the same session.
+        panes.set_panes(&[(name.as_str(), true), ("j1", false)]);
+        let p2 = start_turn(&panes, &sid, &dir, plain_cfg("two"), &nv("/bin/viewer")).await.unwrap();
+        assert_eq!(p2.n, 2);
+        let calls = panes.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(&calls[1][..2], &["run".to_string(), name.clone()]);
+        assert_eq!(&calls[1][3..], pane_argv(&p2).as_slice());
+        // Nothing ever targets a non-J1 session.
+        assert!(calls.iter().all(|c| c[1] == name));
     }
 
     // ── security: token + injection ──
@@ -1115,17 +1118,17 @@ mod tests {
         let token = v["mcpServers"]["j1"]["headers"]["Authorization"].as_str().unwrap().trim_start_matches("Bearer ").to_string();
         let hash = mcp_tokens::sha256_hex(&token);
         let cfg = build_config_with("hello", &p.ws.to_string_lossy(), "", None, Some("cli-1"), Some(&extras));
-        let tmux = Arc::new(FakeTmux::default());
-        let (_proc, _rx) = spawn_plan_agent_turn_with(&state, tmux.clone(), cfg, p.session.clone(), claude_code::parse_line, None).await.unwrap();
-        let calls = tmux.calls();
-        let new = calls.iter().find(|c| c[0] == "new-session").expect("the turn ran in tmux");
-        assert_eq!(new[3], format!("johnnyone_{}", p.session));
+        let panes = Arc::new(FakePanes::default());
+        let (_proc, _rx) = spawn_plan_agent_turn_with(&state, panes.clone(), cfg, p.session.clone(), claude_code::parse_line, None).await.unwrap();
+        let calls = panes.calls();
+        let new = calls.iter().find(|c| c[0] == "run").expect("the turn ran in its pane");
+        assert_eq!(new[1], format!("johnnyone_{}", p.session));
         let dir = turns_dir(&store, &p.id).unwrap();
         let paths = TurnPaths::new(&dir, 1);
         let script = std::fs::read_to_string(&paths.script).unwrap();
         let tmux_cmd = calls.iter().map(|c| c.join(" ")).collect::<Vec<_>>().join("\n");
         for secret in [&token, &hash] {
-            assert!(!tmux_cmd.contains(secret.as_str()), "the tmux command string holds token material");
+            assert!(!tmux_cmd.contains(secret.as_str()), "the panes command string holds token material");
             assert!(!script.contains(secret.as_str()), "the turn script holds token material");
         }
         // The pane command carries the config PATH (inside the script), never the token.
@@ -1152,20 +1155,20 @@ mod tests {
         // Harmless payloads only: if quoting ever broke, the real `sh` run below would execute them.
         let evil = "x'; echo pwned; echo '\" $(echo subst-ran) `echo backtick-ran` ; | & > /dev/null\nnewline $HOME \\";
         let dir = tmp_dir("pat-inject").join("turns");
-        let tmux = FakeTmux::default();
-        let paths = start_turn(&tmux, "S", &dir, plain_cfg(evil), &nv("/bin/viewer")).await.unwrap();
+        let panes = FakePanes::default();
+        let paths = start_turn(&panes, "S", &dir, plain_cfg(evil), &nv("/bin/viewer")).await.unwrap();
         let script = std::fs::read_to_string(&paths.script).unwrap();
-        // The text lives only in the prompt file, byte for byte; neither the script nor any tmux
+        // The text lives only in the prompt file, byte for byte; neither the script nor any panes
         // argument contains any part of it.
         assert_eq!(std::fs::read_to_string(&paths.prompt).unwrap(), evil);
         for needle in ["pwned", "subst-ran", "backtick-ran", "newline", "$HOME"] {
             assert!(!script.contains(needle), "prompt text reached the script: {needle}");
-            assert!(tmux.calls().iter().flatten().all(|a| !a.contains(needle)), "prompt text reached tmux argv");
+            assert!(panes.calls().iter().flatten().all(|a| !a.contains(needle)), "prompt text reached panes argv");
         }
         assert!(script.contains(&format!("\"$(cat {})\"", shell_quote(&paths.prompt.to_string_lossy()))));
         // Run the generated command line through a real POSIX sh with `claude` swapped for printf:
         // the prompt must arrive as ONE argument, verbatim, with no side effect. (A plain `sh`
-        // child, no tmux, no claude CLI.)
+        // child, no panes, no claude CLI.)
         let marker = tmp_dir("pat-inject-marker").join("pwned");
         let evil2 = format!("{evil}; touch {}", marker.display());
         let dir2 = tmp_dir("pat-inject2").join("turns");
@@ -1173,7 +1176,7 @@ mod tests {
         cfg.command = "printf".into();
         cfg.args = vec!["[%s]\\n".into(), cfg.args.pop().unwrap()];
         cfg.working_directory = String::new();
-        let p2 = start_turn(&FakeTmux::default(), "S", &dir2, cfg, &nv("/nonexistent/viewer")).await.unwrap();
+        let p2 = start_turn(&FakePanes::default(), "S", &dir2, cfg, &nv("/nonexistent/viewer")).await.unwrap();
         let out = std::process::Command::new("sh").arg(&p2.script).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let jsonl = std::fs::read_to_string(&p2.jsonl).unwrap();
@@ -1223,7 +1226,7 @@ mod tests {
             cfg.command = "printf".into();
             cfg.args = vec!["[%s]\\n".into(), cfg.args.pop().unwrap()];
             cfg.working_directory = String::new();
-            let p = start_turn(&FakeTmux::default(), "S", &dir, cfg, &viewer).await.unwrap();
+            let p = start_turn(&FakePanes::default(), "S", &dir, cfg, &viewer).await.unwrap();
             let out = std::process::Command::new("sh").arg(&p.script).output().unwrap();
             String::from_utf8_lossy(&out.stdout).to_string()
         };
@@ -1277,7 +1280,7 @@ mod tests {
     async fn pane_shell_output_strips_terminal_controls() {
         // A "claude" that writes escape sequences to stdout AND stderr, then fails; and a prompt
         // that carries one too. Whatever the pane prints must contain no ESC/BEL/C1 — while the
-        // jsonl data path keeps the bytes untouched. (A plain `sh` child, no tmux, no claude CLI.)
+        // jsonl data path keeps the bytes untouched. (A plain `sh` child, no panes, no claude CLI.)
         let dir = tmp_dir("pat-esc").join("turns");
         let mut cfg = plain_cfg("hello \u{1b}]52;c;QUJD\u{07} you");
         let prompt = cfg.args.pop().unwrap();
@@ -1288,7 +1291,7 @@ mod tests {
             prompt,
         ];
         cfg.working_directory = String::new();
-        let p = start_turn(&FakeTmux::default(), "S", &dir, cfg, &nv("/nonexistent")).await.unwrap();
+        let p = start_turn(&FakePanes::default(), "S", &dir, cfg, &nv("/nonexistent")).await.unwrap();
         let out = std::process::Command::new("sh").arg(&p.script).output().unwrap();
         let stdout = out.stdout;
         let text = String::from_utf8_lossy(&stdout);
@@ -1311,22 +1314,22 @@ mod tests {
         let p = plan(&state, &store, "A").await;
         let extras = plan_agent_extras(&state, &p.session).unwrap().unwrap();
         let cfg = build_config_with("one", &p.ws.to_string_lossy(), "", None, None, Some(&extras));
-        let tmux = Arc::new(FakeTmux::default());
-        let (_proc, rx) = spawn_plan_agent_turn_with(&state, tmux.clone(), cfg.clone(), p.session.clone(), claude_code::parse_line, None).await.unwrap();
+        let panes = Arc::new(FakePanes::default());
+        let (_proc, rx) = spawn_plan_agent_turn_with(&state, panes.clone(), cfg.clone(), p.session.clone(), claude_code::parse_line, None).await.unwrap();
         // Turn 1 created the pane and it is running.
-        tmux.set_panes(&format!("%4\t0\tjohnnyone_{}\n", p.session));
+        panes.set_panes(&[(format!("johnnyone_{}", p.session).as_str(), false)]);
         // The chat paths' claim refuses before anything is stored…
         let e = crate::services::chat_host::claim_plan_agent_turn(&state, &p.session, "claude_code").err().expect("busy");
         assert_eq!(e, PLAN_AGENT_BUSY);
         // The Plans chat has no Stop control, so the text must not point at one.
         assert_eq!(e, "The plan agent is still answering the last message. Try again when it finishes.");
         // …and the spawn itself refuses (the authoritative claim).
-        let Err(e) = spawn_plan_agent_turn_with(&state, tmux.clone(), cfg.clone(), p.session.clone(), claude_code::parse_line, None).await else {
+        let Err(e) = spawn_plan_agent_turn_with(&state, panes.clone(), cfg.clone(), p.session.clone(), claude_code::parse_line, None).await else {
             panic!("a second turn started while one was in flight");
         };
         assert_eq!(e, PLAN_AGENT_BUSY);
         // Turn 1 is unharmed: no respawn, no second turn's files, and it still completes.
-        assert!(tmux.calls().iter().all(|c| c[0] != "respawn-pane"), "turn 1 was respawned");
+        assert_eq!(panes.calls().len(), 1, "turn 1 was replaced");
         let dir = turns_dir(&store, &p.id).unwrap();
         assert_eq!(next_turn_number(&dir), 2);
         std::fs::write(TurnPaths::new(&dir, 1).jsonl, FIXTURE).unwrap();
@@ -1353,7 +1356,7 @@ mod tests {
                     let dir = dir.clone();
                     sc.spawn(move || {
                         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-                        rt.block_on(start_turn(&FakeTmux::default(), "S", &dir, plain_cfg(&format!("t{i}")), &nv("/v"))).unwrap().n
+                        rt.block_on(start_turn(&FakePanes::default(), "S", &dir, plain_cfg(&format!("t{i}")), &nv("/v"))).unwrap().n
                     })
                 })
                 .collect();
@@ -1410,11 +1413,11 @@ mod tests {
     #[tokio::test]
     async fn superseded_turn_tail_ends_even_with_a_live_pane() {
         let dir = tmp_dir("pat-super").join("turns");
-        let tmux = Arc::new(FakeTmux::default());
-        tmux.set_panes("%1\t0\tjohnnyone_S\n"); // alive — but now running turn 2
+        let panes = Arc::new(FakePanes::default());
+        panes.set_panes(&[("johnnyone_S", false)]); // alive — but now running turn 2
         let (_p, rx, _paths) =
-            spawn_turn_with(tmux.clone(), "S", &dir, plain_cfg("one"), &nv("/v"), claude_code::parse_line, FAST, None).await.unwrap();
-        start_turn(tmux.as_ref(), "S", &dir, plain_cfg("two"), &nv("/v")).await.unwrap();
+            spawn_turn_with(panes.clone(), "S", &dir, plain_cfg("one"), &nv("/v"), claude_code::parse_line, FAST, None).await.unwrap();
+        start_turn(panes.as_ref(), "S", &dir, plain_cfg("two"), &nv("/v")).await.unwrap();
         let chunks = collect(rx).await;
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].chunk_type, ChunkType::Error);
@@ -1433,13 +1436,13 @@ mod tests {
     #[tokio::test]
     async fn completion_detected_from_jsonl_result_event() {
         let dir = tmp_dir("pat-done").join("turns");
-        let tmux = Arc::new(FakeTmux::default());
+        let panes = Arc::new(FakePanes::default());
         let (mut proc, rx, paths) =
-            spawn_turn_with(tmux.clone(), "S", &dir, plain_cfg("hi"), &nv("/v"), claude_code::parse_line, FAST, None).await.unwrap();
+            spawn_turn_with(panes.clone(), "S", &dir, plain_cfg("hi"), &nv("/v"), claude_code::parse_line, FAST, None).await.unwrap();
         assert!(proc.is_running());
         // The pane is alive the whole time and NO exit sidecar is written: only the result event
         // can complete the turn.
-        tmux.set_panes("%1\t0\tjohnnyone_S\n");
+        panes.set_panes(&[("johnnyone_S", false)]);
         std::fs::write(&paths.jsonl, FIXTURE).unwrap();
         let chunks = collect(rx).await;
         let last = chunks.last().unwrap();
@@ -1454,10 +1457,10 @@ mod tests {
     #[tokio::test]
     async fn crash_without_result_is_an_error_with_last_stderr_line() {
         let dir = tmp_dir("pat-crash").join("turns");
-        let tmux = Arc::new(FakeTmux::default());
-        tmux.set_panes("%1\t0\tjohnnyone_S\n");
+        let panes = Arc::new(FakePanes::default());
+        panes.set_panes(&[("johnnyone_S", false)]);
         let (_proc, rx, paths) =
-            spawn_turn_with(tmux.clone(), "S", &dir, plain_cfg("hi"), &nv("/v"), claude_code::parse_line, FAST, None).await.unwrap();
+            spawn_turn_with(panes.clone(), "S", &dir, plain_cfg("hi"), &nv("/v"), claude_code::parse_line, FAST, None).await.unwrap();
         let partial: String = FIXTURE.lines().take(2).map(|l| format!("{l}\n")).collect();
         std::fs::write(&paths.jsonl, partial).unwrap();
         std::fs::write(&paths.stderr, "warming up\nError: MCP server j1 failed to start\n\n").unwrap();
@@ -1475,9 +1478,9 @@ mod tests {
     #[tokio::test]
     async fn pane_killed_mid_turn_is_an_error_not_a_hang() {
         let dir = tmp_dir("pat-gone").join("turns");
-        let tmux = Arc::new(FakeTmux::default()); // no pane listed → gone
+        let panes = Arc::new(FakePanes::default()); // no pane listed → gone
         let (_proc, rx, _paths) =
-            spawn_turn_with(tmux.clone(), "S", &dir, plain_cfg("hi"), &nv("/v"), claude_code::parse_line, FAST, None).await.unwrap();
+            spawn_turn_with(panes.clone(), "S", &dir, plain_cfg("hi"), &nv("/v"), claude_code::parse_line, FAST, None).await.unwrap();
         let chunks = collect(rx).await;
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].chunk_type, ChunkType::Error);
@@ -1487,10 +1490,10 @@ mod tests {
     #[tokio::test]
     async fn structured_parse_identical_to_headless_path() {
         let dir = tmp_dir("pat-parse").join("turns");
-        let tmux = Arc::new(FakeTmux::default());
-        tmux.set_panes("%1\t0\tjohnnyone_S\n");
+        let panes = Arc::new(FakePanes::default());
+        panes.set_panes(&[("johnnyone_S", false)]);
         let (_proc, rx, paths) =
-            spawn_turn_with(tmux.clone(), "S", &dir, plain_cfg("hi"), &nv("/v"), claude_code::parse_line, FAST, None).await.unwrap();
+            spawn_turn_with(panes.clone(), "S", &dir, plain_cfg("hi"), &nv("/v"), claude_code::parse_line, FAST, None).await.unwrap();
         // Written in uneven pieces (a line split mid-way) the way tee appends.
         let bytes = FIXTURE.as_bytes();
         {
@@ -1514,31 +1517,31 @@ mod tests {
     #[tokio::test]
     async fn stop_cancels_tail_and_kills_only_the_agent_pane() {
         let dir = tmp_dir("pat-stop").join("turns");
-        let tmux = Arc::new(FakeTmux::default());
-        tmux.set_panes("%9\t0\tjohnnyone_S\n%3\t0\tj1\n");
+        let panes = Arc::new(FakePanes::default());
+        panes.set_panes(&[("johnnyone_S", false), ("j1", false)]);
         let (mut proc, rx, _paths) =
-            spawn_turn_with(tmux.clone(), "S", &dir, plain_cfg("hi"), &nv("/v"), claude_code::parse_line, FAST, None).await.unwrap();
+            spawn_turn_with(panes.clone(), "S", &dir, plain_cfg("hi"), &nv("/v"), claude_code::parse_line, FAST, None).await.unwrap();
         proc.kill().await.unwrap();
         assert!(!proc.is_running());
         assert!(collect(rx).await.is_empty(), "a stopped turn just closes the stream");
-        let respawns: Vec<_> = tmux.calls().into_iter().filter(|c| c[0] == "respawn-pane").collect();
-        assert_eq!(respawns.last().unwrap()[3], "%9");
-        assert!(respawns.iter().all(|c| c[3] == "%9"));
+        let runs = panes.calls();
+        assert!(runs.last().unwrap().join(" ").contains("turn stopped by J1"));
+        assert!(runs.iter().all(|c| c[1] == "johnnyone_S"));
     }
 
     // ── follow-ups (brief plan-agent-followups) ──
 
-    /// Run the host chat path for a plan agent against a fake tmux, in the background.
+    /// Run the host chat path for a plan agent against fake panes, in the background.
     fn host_turn(
         state: &AppState,
-        tmux: Arc<FakeTmux>,
+        panes: Arc<FakePanes>,
         sid: &str,
         text: &str,
         idle: Duration,
     ) -> tokio::task::JoinHandle<Result<crate::services::chat_host::ChatRunResult, String>> {
         let (st, sid, text) = (state.clone(), sid.to_string(), text.to_string());
         tokio::spawn(async move {
-            crate::services::chat_host::send_chat_message_blocking_with(&st, tmux, sid, text, idle).await
+            crate::services::chat_host::send_chat_message_blocking_with(&st, panes, sid, text, idle).await
         })
     }
 
@@ -1598,11 +1601,11 @@ mod tests {
         let store = use_store(&state);
         let p = plan(&state, &store, "A").await;
         let _held = claim_turn(&state, &p.session).unwrap(); // a turn in flight
-        let tmux = Arc::new(FakeTmux::default());
-        let e = host_turn(&state, tmux.clone(), &p.session, "second", Duration::from_secs(5)).await.unwrap().err().expect("busy");
+        let panes = Arc::new(FakePanes::default());
+        let e = host_turn(&state, panes.clone(), &p.session, "second", Duration::from_secs(5)).await.unwrap().err().expect("busy");
         assert_eq!(e, PLAN_AGENT_BUSY);
         assert_eq!(message_count(&state, &p.session), 0, "a refused send stored a message");
-        assert!(tmux.calls().is_empty(), "a refused send touched tmux");
+        assert!(panes.calls().is_empty(), "a refused send touched tmux");
         assert_eq!(next_turn_number(&turns_dir(&store, &p.id).unwrap()), 1, "no turn files");
     }
 
@@ -1708,9 +1711,9 @@ mod tests {
         let (state, _r) = test_state();
         let store = use_store(&state);
         let p = plan(&state, &store, "A").await;
-        let tmux = Arc::new(FakeTmux::default());
-        tmux.set_panes(&format!("%4\t0\tjohnnyone_{}\n", p.session));
-        let h = host_turn(&state, tmux.clone(), &p.session, "hi", Duration::from_secs(10));
+        let panes = Arc::new(FakePanes::default());
+        panes.set_panes(&[(format!("johnnyone_{}", p.session).as_str(), false)]);
+        let h = host_turn(&state, panes.clone(), &p.session, "hi", Duration::from_secs(10));
         let t = TurnPaths::new(&turns_dir(&store, &p.id).unwrap(), 1);
         wait_for(&t.script).await;
         let partial: String = FIXTURE.lines().take(2).map(|l| format!("{l}\n")).collect();
@@ -1739,17 +1742,18 @@ mod tests {
         let (state, _r) = test_state();
         let store = use_store(&state);
         let p = plan(&state, &store, "A").await;
-        let tmux = Arc::new(FakeTmux::default());
-        tmux.set_panes(&format!("%3\t0\tj1\n%7\t0\tjohnnyone_{}\n", p.session));
-        let r = host_turn(&state, tmux.clone(), &p.session, "hi", Duration::from_millis(300)).await.unwrap().unwrap();
+        let panes = Arc::new(FakePanes::default());
+        panes.set_panes(&[("j1", false), (format!("johnnyone_{}", p.session).as_str(), false)]);
+        let r = host_turn(&state, panes.clone(), &p.session, "hi", Duration::from_millis(300)).await.unwrap().unwrap();
         assert_eq!(r.assistant_message.content, crate::services::chat_host::TURN_TIMEOUT_MESSAGE);
         assert_eq!(r.assistant_message.finish_reason.as_deref(), Some("timeout"));
-        let respawns: Vec<Vec<String>> = tmux.calls().into_iter().filter(|c| c[0] == "respawn-pane").collect();
+        let runs = panes.calls();
         // [0] starts the turn in the existing pane; [1] is the stop.
-        let stop = respawns.last().unwrap();
-        assert_eq!(&stop[..4], &["respawn-pane", "-k", "-t", "%7"]);
+        let name = format!("johnnyone_{}", p.session);
+        let stop = runs.last().unwrap();
+        assert_eq!(&stop[..2], &["run".to_string(), name.clone()]);
         assert!(stop.join(" ").contains("turn stopped by J1"), "{stop:?}");
-        assert!(respawns.iter().all(|c| c[3] == "%7"), "another pane was touched: {respawns:?}");
+        assert!(runs.iter().all(|c| c[1] == name), "another pane was touched: {runs:?}");
         assert!(state.active_processes.lock().await.get(&p.session).is_none());
         // The tail saw the cancel and dropped the slot: a new claim succeeds.
         for _ in 0..100 {
@@ -1818,11 +1822,11 @@ mod tests {
             (&archived_worker, crate::services::chat_host::CHAT_SESSION_ENDED),
             (&archived, crate::services::chat_host::CHAT_SESSION_ARCHIVED),
         ] {
-            let tmux = Arc::new(FakeTmux::default());
-            let e = host_turn(&state, tmux.clone(), sid, "hello", Duration::from_secs(5)).await.unwrap().err().expect("refused");
+            let panes = Arc::new(FakePanes::default());
+            let e = host_turn(&state, panes.clone(), sid, "hello", Duration::from_secs(5)).await.unwrap().err().expect("refused");
             assert_eq!(e, want);
             assert_eq!(message_count(&state, sid), 0, "a refused chat stored a message");
-            assert!(tmux.calls().is_empty());
+            assert!(panes.calls().is_empty());
             assert!(crate::services::chat_host::claim_plan_agent_turn(&state, sid, "claude_code").is_err());
         }
         // G-2-20: a CLOSED plan's briefing session (its retire failed) is refused, not chatted to.
@@ -1832,11 +1836,11 @@ mod tests {
         st2.db
             .with_conn(|c| c.execute("UPDATE agent_plans SET status = 'closed' WHERE id = ?1", params![p.id]).map_err(|e| e.to_string()))
             .unwrap();
-        let tmux = Arc::new(FakeTmux::default());
-        let e = host_turn(&st2, tmux.clone(), &p.session, "hello", Duration::from_secs(5)).await.unwrap().err().expect("refused");
+        let panes = Arc::new(FakePanes::default());
+        let e = host_turn(&st2, panes.clone(), &p.session, "hello", Duration::from_secs(5)).await.unwrap().err().expect("refused");
         assert_eq!(e, crate::services::chat_host::CHAT_PLAN_AGENT_RETIRED);
         assert_eq!(message_count(&st2, &p.session), 0);
-        assert!(tmux.calls().is_empty());
+        assert!(panes.calls().is_empty());
         // A live standalone session and a not-yet-known relay session still chat.
         let live = mk();
         assert!(crate::services::chat_host::claim_plan_agent_turn(&state, &live, "claude_code").unwrap().is_none());
@@ -1851,9 +1855,9 @@ mod tests {
         let p = plan(&state, &store, "A").await;
         let extras = plan_agent_extras(&state, &p.session).unwrap().unwrap();
         let cfg = build_config_with("one", &p.ws.to_string_lossy(), "", None, None, Some(&extras));
-        let tmux = Arc::new(FakeTmux::default());
-        tmux.set_panes(&format!("%5\t0\tjohnnyone_{}\n", p.session));
-        let (proc, _rx) = spawn_plan_agent_turn_with(&state, tmux.clone(), cfg, p.session.clone(), claude_code::parse_line, None).await.unwrap();
+        let panes = Arc::new(FakePanes::default());
+        panes.set_panes(&[(format!("johnnyone_{}", p.session).as_str(), false)]);
+        let (proc, _rx) = spawn_plan_agent_turn_with(&state, panes.clone(), cfg, p.session.clone(), claude_code::parse_line, None).await.unwrap();
         state.active_processes.lock().await.insert(p.session.clone(), proc);
         assert!(claim_turn(&state, &p.session).is_err(), "held while the turn runs");
         crate::services::chat_host::stop_generation(&state, p.session.clone()).await.unwrap();
@@ -1873,10 +1877,10 @@ mod tests {
     #[tokio::test]
     async fn partial_final_result_line_plus_exit_is_a_result() {
         let dir = tmp_dir("pat-partial").join("turns");
-        let tmux = Arc::new(FakeTmux::default());
-        tmux.set_panes("%1\t0\tjohnnyone_S\n");
+        let panes = Arc::new(FakePanes::default());
+        panes.set_panes(&[("johnnyone_S", false)]);
         let (_p, rx, paths) =
-            spawn_turn_with(tmux.clone(), "S", &dir, plain_cfg("hi"), &nv("/v"), claude_code::parse_line, FAST, None).await.unwrap();
+            spawn_turn_with(panes.clone(), "S", &dir, plain_cfg("hi"), &nv("/v"), claude_code::parse_line, FAST, None).await.unwrap();
         std::fs::write(&paths.jsonl, FIXTURE.trim_end_matches('\n')).unwrap();
         std::fs::write(&paths.exit, "0\n").unwrap();
         let chunks = collect(rx).await;
@@ -1901,7 +1905,7 @@ mod tests {
         };
         for p in [&a, &b, &c, &d] {
             let (dir, _) = start(p);
-            start_turn(&FakeTmux::default(), &p.session, &dir, plain_cfg("hi"), &nv("/v")).await.unwrap();
+            start_turn(&FakePanes::default(), &p.session, &dir, plain_cfg("hi"), &nv("/v")).await.unwrap();
         }
         std::fs::write(&start(&c).1.exit, "0\n").unwrap();
         std::fs::write(&start(&d).1.settled, "tail\n").unwrap();
@@ -1912,19 +1916,19 @@ mod tests {
                 conn.execute("INSERT INTO messages (id, session_id, role, content) VALUES ('a1', ?1, 'assistant', '')", params![a.session]).map_err(|e| e.to_string())
             })
             .unwrap();
-        let tmux = FakeTmux::default();
-        tmux.set_panes(&format!("%2\t0\tjohnnyone_{}\n%3\t1\tjohnnyone_{}\n%9\t0\tj1\n", a.session, b.session));
+        let panes = FakePanes::default();
+        panes.set_panes(&[(format!("johnnyone_{}", a.session).as_str(), false), (format!("johnnyone_{}", b.session).as_str(), true), ("j1", false)]);
 
-        let got = reconcile_interrupted_turns_with(&state, &tmux).await;
+        let got = reconcile_interrupted_turns_with(&state, &panes).await;
         let mut got_ids: Vec<(String, bool)> = got.iter().map(|t| (t.session_id.clone(), t.killed)).collect();
         got_ids.sort();
         let mut want = vec![(a.session.clone(), true), (b.session.clone(), false)];
         want.sort();
         assert_eq!(got_ids, want);
-        let respawns: Vec<Vec<String>> = tmux.calls().into_iter().filter(|c| c[0] == "respawn-pane").collect();
-        assert_eq!(respawns.len(), 1);
-        assert_eq!(&respawns[0][..4], &["respawn-pane", "-k", "-t", "%2"]);
-        assert!(respawns[0].join(" ").contains("interrupted by an engine restart"));
+        let runs = panes.calls();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(&runs[0][..2], &["run".to_string(), format!("johnnyone_{}", a.session)]);
+        assert!(runs[0].join(" ").contains("interrupted by an engine restart"));
         // a: the placeholder row now carries the failure; b: a new assistant row.
         assert_eq!(message_count(&state, &a.session), 2);
         assert_eq!(last_message(&state, &a.session), ("assistant".into(), INTERRUPTED_BY_RESTART.into(), Some("interrupted".into())));
@@ -1935,58 +1939,58 @@ mod tests {
         assert!(pa.script.exists() && pa.jsonl.exists() && pa.prompt.exists() && !pa.exit.exists());
         assert!(!turn_in_flight(&state, &a.session));
         // Idempotent: a second start records nothing and kills nothing.
-        let calls = tmux.calls().len();
-        assert!(reconcile_interrupted_turns_with(&state, &tmux).await.is_empty());
-        assert_eq!(tmux.calls().len(), calls);
+        let calls = panes.calls().len();
+        assert!(reconcile_interrupted_turns_with(&state, &panes).await.is_empty());
+        assert_eq!(panes.calls().len(), calls);
         assert_eq!(message_count(&state, &b.session), 1);
         // G-1-7: a legacy turn (an older binary: no `.started`) is settled once, silently.
         let f = plan(&state, &store, "F").await;
         let (dir, pf) = start(&f);
-        start_turn(&FakeTmux::default(), &f.session, &dir, plain_cfg("hi"), &nv("/v")).await.unwrap();
+        start_turn(&FakePanes::default(), &f.session, &dir, plain_cfg("hi"), &nv("/v")).await.unwrap();
         std::fs::remove_file(&pf.started).unwrap();
-        let calls = tmux.calls().len();
-        assert!(reconcile_interrupted_turns_with(&state, &tmux).await.is_empty());
+        let calls = panes.calls().len();
+        assert!(reconcile_interrupted_turns_with(&state, &panes).await.is_empty());
         assert!(pf.settled.exists(), "legacy turn settled");
         assert_eq!(message_count(&state, &f.session), 0, "no false 'interrupted' for a legacy turn");
         assert!(
-            tmux.calls()[calls..].iter().all(|c| c[0] != "respawn-pane"),
+            panes.calls()[calls..].is_empty(),
             "a legacy turn without a live pane: nothing killed"
         );
         // G-2-16: a legacy turn whose pane is STILL RUNNING is killed silently, then settled.
         let l = plan(&state, &store, "L").await;
         let (dir, pl) = start(&l);
-        start_turn(&FakeTmux::default(), &l.session, &dir, plain_cfg("hi"), &nv("/v")).await.unwrap();
+        start_turn(&FakePanes::default(), &l.session, &dir, plain_cfg("hi"), &nv("/v")).await.unwrap();
         std::fs::remove_file(&pl.started).unwrap();
-        let live_tmux = FakeTmux::default();
-        live_tmux.set_panes(&format!("%8\t0\tjohnnyone_{}\n", l.session));
-        assert!(reconcile_interrupted_turns_with(&state, &live_tmux).await.is_empty(), "nothing recorded");
-        let kills: Vec<Vec<String>> = live_tmux.calls().into_iter().filter(|c| c[0] == "respawn-pane").collect();
+        let live_panes = FakePanes::default();
+        live_panes.set_panes(&[(format!("johnnyone_{}", l.session).as_str(), false)]);
+        assert!(reconcile_interrupted_turns_with(&state, &live_panes).await.is_empty(), "nothing recorded");
+        let kills = live_panes.calls();
         assert_eq!(kills.len(), 1);
-        assert_eq!(&kills[0][..4], &["respawn-pane", "-k", "-t", "%8"]);
+        assert_eq!(&kills[0][..2], &["run".to_string(), format!("johnnyone_{}", l.session)]);
         assert!(pl.settled.exists());
         assert_eq!(message_count(&state, &l.session), 0);
         // G-1-7: a plan that left briefing (accepted) or whose agent is retired gets nothing.
         let g = plan(&state, &store, "G").await;
         let (dir, pg) = start(&g);
-        start_turn(&FakeTmux::default(), &g.session, &dir, plain_cfg("hi"), &nv("/v")).await.unwrap();
+        start_turn(&FakePanes::default(), &g.session, &dir, plain_cfg("hi"), &nv("/v")).await.unwrap();
         state
             .db
             .with_conn(|c| c.execute("UPDATE agent_plans SET initiative_status = 'planning' WHERE id = ?1", params![g.id]).map_err(|e| e.to_string()))
             .unwrap();
         let h = plan(&state, &store, "H").await;
         let (dir, ph) = start(&h);
-        start_turn(&FakeTmux::default(), &h.session, &dir, plain_cfg("hi"), &nv("/v")).await.unwrap();
+        start_turn(&FakePanes::default(), &h.session, &dir, plain_cfg("hi"), &nv("/v")).await.unwrap();
         crate::services::sessions::mark_session_archived(&state, &h.session).unwrap();
-        assert!(reconcile_interrupted_turns_with(&state, &tmux).await.is_empty());
+        assert!(reconcile_interrupted_turns_with(&state, &panes).await.is_empty());
         assert_eq!(message_count(&state, &g.session) + message_count(&state, &h.session), 0);
         assert!(!pg.settled.exists() && !ph.settled.exists(), "not touched at all");
-        assert!(tmux.calls()[calls..].iter().all(|c| c[0] != "respawn-pane"), "nothing killed");
+        assert!(panes.calls()[calls..].is_empty(), "nothing killed");
         // A turn this engine is running (slot held) is never touched.
         let e = plan(&state, &store, "E").await;
         let (dir, _) = start(&e);
-        start_turn(&FakeTmux::default(), &e.session, &dir, plain_cfg("hi"), &nv("/v")).await.unwrap();
+        start_turn(&FakePanes::default(), &e.session, &dir, plain_cfg("hi"), &nv("/v")).await.unwrap();
         let _held = claim_turn(&state, &e.session).unwrap();
-        assert!(reconcile_interrupted_turns_with(&state, &tmux).await.is_empty());
+        assert!(reconcile_interrupted_turns_with(&state, &panes).await.is_empty());
         assert_eq!(message_count(&state, &e.session), 0);
     }
 
